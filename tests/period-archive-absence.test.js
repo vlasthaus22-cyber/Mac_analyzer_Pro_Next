@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mainMacAbsenceReport } from "../src/core/main-mac-absence.js";
+import { mainAbsenceExportSheets, mainMacAbsenceReport } from "../src/core/main-mac-absence.js";
 import { selectArchiveSnapshotIds } from "../src/core/portable-archive.js";
 import { Database } from "../src/data/database.js";
 import { detectMapping, inspectPortableArchiveHeader, readPortableArchiveEvents } from "../src/data/importer.js";
@@ -76,4 +76,68 @@ test("SmartRoom reserves the uniquely labelled location ID even when the sheet a
   const result = detectMapping(headers, [[gone, "SR-GENERIC", "12345", "DEV-1"]], "smartroom");
   assert.equal(result.smartroomId, 2);
   assert.equal(result.deviceId, 3);
+});
+
+test("the selected date window excludes future observations and exports the last Main, first miss and saved comment", async () => {
+  const snapshots = Array.from({ length: 8 }, (_, i) => ({
+    id: String(i), name: "Main-" + i, createdAt: new Date(2026, 10, i + 1, 12).toISOString(),
+    mainUniqueMacs: i === 0 || i === 6 ? 1 : 0,
+  }));
+  const visit = async (id, accept) => accept(id === "0" || id === "6" ? [details] : []);
+  const period = { from: "2026-11-02", to: "2026-11-06" };
+  const report = await mainMacAbsenceReport(snapshots, visit, period);
+  assert.equal(report.available, 5);
+  assert.equal(report.rows.length, 1);
+  assert.equal(report.rows[0].snapshotName, "Main-0");
+  assert.equal(report.rows[0].firstMissing.name, "Main-1");
+  assert.equal((await mainMacAbsenceReport(snapshots, visit)).rows.length, 0, "return after the chosen period only affects the unfiltered report");
+  const sheets = mainAbsenceExportSheets(report.rows, new Map([[gone, "Проверить порт"]]), period);
+  const rows = [];
+  for await (const row of sheets[0].rows) rows.push(row);
+  assert.equal(rows[0][10], "Main-0");
+  assert.equal(rows[0][12], "Main-1");
+  assert.equal(rows[0][16], "Проверить порт");
+  assert.deepEqual((await sheets[1].rows.next()).value.slice(0, 2), [period.from, period.to]);
+});
+
+test("the persistent Main MAC counter and comments survive deleting a Final and merge additively from a backup", async () => {
+  const source = new Database("mac-analyzer-pro-next-test-" + crypto.randomUUID());
+  const other = new Database("mac-analyzer-pro-next-test-" + crypto.randomUUID());
+  await source.saveFinal({ id: "history-one", devices: [{ ...details, id: "first" }, { id: "smartroom-only", mac: "02:00:00:00:00:03", source: "SmartRoom" }] });
+  await source.saveFinal({ id: "history-two", devices: [{ ...details, id: "first" }] });
+  assert.equal(await source.knownMainMacCount(), 1);
+  await source.saveMainMacComment(gone.toLowerCase(), "  Проверить порт  ");
+  await source.deleteSnapshots(["history-one", "history-two"]);
+  const reopened = new Database(source.name);
+  assert.equal(await reopened.knownMainMacCount(), 1);
+  assert.equal((await reopened.mainMacComments()).get(gone), "Проверить порт");
+  await other.saveFinal({ id: "current", devices: [{ id: "new", mac: present, source: "Main" }] });
+  const backup = new globalThis.File([await new globalThis.Response(reopened.exportArchiveStream()).blob()], "backup.madb.json");
+  const header = await inspectPortableArchiveHeader(backup);
+  await other.importArchiveEvents(header, readPortableArchiveEvents(backup));
+  assert.equal(await other.knownMainMacCount(), 2);
+  assert.equal((await other.mainMacComments()).get(gone), "Проверить порт");
+});
+
+test("preview reads only the archive header first and skips binary attachments while validating JSON", async () => {
+  const prefix = '{"format":"MAC_ANALYZER_NEXT_ARCHIVE","version":1,"originalFiles":[';
+  const tail = '],"snapshots":[{"id":"small","devices":[{"mac":"' + gone + '"}]}],"settings":[{"key":"other","value":true}]}';
+  const body = JSON.stringify({ chunks: ["A".repeat(900_000)] });
+  const blob = new globalThis.File([prefix + body + tail], "old.madb.json");
+  let bytes = 0;
+  const file = {
+    size: blob.size,
+    slice(start, end) {
+      const piece = blob.slice(start, end);
+      bytes += piece.size;
+      return piece;
+    },
+  };
+  assert.equal((await inspectPortableArchiveHeader(file, { stopAfterHeader: true })).version, 1);
+  assert.ok(bytes < blob.size / 2, "format/version inspection must not reread the entire archive");
+  const events = [];
+  for await (const event of readPortableArchiveEvents(file, { analyticsOnly: true })) events.push(event);
+  assert.deepEqual(events.map(({ type }) => type), ["snapshotChunk", "snapshot"]);
+  const malformed = new globalThis.File([prefix + body + tail + " extra"], "malformed.madb.json");
+  await assert.rejects(async () => { for await (const event of readPortableArchiveEvents(malformed, { analyticsOnly: true })) assert.ok(event); }, /после корневого объекта|JSON/);
 });

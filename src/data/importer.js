@@ -549,6 +549,7 @@ function jsonTokenReader(file, encoding, signal) {
   const iterator = jsonTokens(file, encoding, signal)[Symbol.asyncIterator]();
   let buffered = null;
   return {
+    async close() { await iterator.return(); },
     async peek() {
       if (!buffered) buffered = await iterator.next();
       return buffered.done ? null : buffered.value;
@@ -657,7 +658,7 @@ function archivedSourceChunkSize(value) {
   return bytes;
 }
 
-export async function inspectPortableArchiveHeader(file, { signal } = {}) {
+export async function inspectPortableArchiveHeader(file, { signal, stopAfterHeader = false } = {}) {
   const reader = jsonTokenReader(file, "utf-8", signal);
   if ((await reader.take())?.type !== "{") throw new Error("Неподдерживаемый формат архива");
   const header = Object.create(null);
@@ -670,13 +671,14 @@ export async function inspectPortableArchiveHeader(file, { signal } = {}) {
       if (seen.has(key.value)) throw new Error(`JSON архива содержит повторное поле ${key.value}`);
       seen.add(key.value);
       header[key.value] = await parseJsonValue(reader);
+      if (stopAfterHeader && seen.size === 2) { await reader.close(); break; }
     } else await skipJsonValue(reader);
     const separator = await reader.take();
     if (separator?.type === "}") break;
     if (separator?.type !== ",") throw new SyntaxError("JSON архива: ожидалась запятая в объекте");
     key = await reader.take();
   }
-  if (await reader.take()) throw new SyntaxError("JSON содержит данные после корневого объекта");
+  if ((!stopAfterHeader || seen.size < 2) && await reader.take()) throw new SyntaxError("JSON содержит данные после корневого объекта");
   if (header.format === "MAC_ANALYZER_NEXT_ARCHIVE" && header.version === 1) return header;
   if (header.format === "mac-analyzer-full-json" && header.version === 2) return { ...header, sourceFormat: header.format };
   if (header.format === "mac-analyzer-devices-json" && header.version === 2) return { ...header, sourceFormat: header.format };
@@ -1098,7 +1100,7 @@ async function* legacyWorkspaceSettingEvents(reader, signal, onProgress) {
   }
 }
 
-export async function* readPortableArchiveEvents(file, { batchSize = 128, signal, onProgress = () => {}, sourceFormat = "" } = {}) {
+export async function* readPortableArchiveEvents(file, { batchSize = 128, signal, onProgress = () => {}, sourceFormat = "", analyticsOnly = false } = {}) {
   if (!file || typeof file.slice !== "function" || !Number.isFinite(file.size)) throw new Error("Файл архива не поддерживает потоковое чтение");
   const reader = jsonTokenReader(file, "utf-8", signal);
   if ((await reader.take())?.type !== "{") throw new Error("Неподдерживаемый формат архива");
@@ -1115,7 +1117,9 @@ export async function* readPortableArchiveEvents(file, { batchSize = 128, signal
     if (key.type !== "string" || (await reader.take())?.type !== ":") throw new SyntaxError("JSON архива: неверная структура корневого объекта");
     if (seen.has(key.value)) throw new Error(`Архив содержит повторное поле ${key.value}`);
     seen.add(key.value);
-    if (key.value === "snapshots") {
+    if (analyticsOnly && !["snapshots", "inventory", "history", "dataQualityReports", "format", "version", "exportedAt", "allDevices", "movementHistory"].includes(key.value)) {
+      await skipJsonValue(reader);
+    } else if (key.value === "snapshots") {
       if ((await reader.take())?.type !== "[") throw new Error("Некорректная структура архива: snapshots");
       let next = await reader.take();
       if (next?.type !== "]") {

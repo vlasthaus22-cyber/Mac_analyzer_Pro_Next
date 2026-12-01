@@ -16,6 +16,7 @@ import { compactFinalDevice, compactPreviousFinalDevice, FINAL_ANALYTICS_INDEX_S
 import { defaultInventoryColumnConfig } from "../core/inventory-columns.js";
 import { DEFAULT_HISTORY_ENRICHMENT_SETTINGS, normalizeHistoryEnrichmentSettings, normalizeLegacyWorkspaceFiles } from "../core/history-enrichment-settings.js";
 import { PORTABLE_ARCHIVE_RECORD_COLLECTIONS } from "../core/portable-archive.js";
+import { observeMainMacs } from "../core/main-mac-absence.js";
 import { createWorkspaceSourceHandleRecord, WORKSPACE_SOURCE_ROLES, workspaceSourceHandleKey } from "../core/workspace-source-handles.js";
 import { BATCH_DIRECTORY_ROLES, batchDirectoryHandleKey, createBatchDirectoryHandleRecord } from "../core/batch-directory-handles.js";
 import { mergeInventoryObservations } from "../core/inventory-merge.js";
@@ -57,6 +58,47 @@ const FINAL_ANALYTICS_IDENTITY_POSITION_WIDTH = 12;
 const INDEXED_DB_KEY_READ_BATCH_SIZE = 250;
 const SNAPSHOT_TIME_LOOKUP_MAX_IDS = 500;
 const ARCHIVE_PAGE_SIZE = 128;
+const MAIN_MAC_BUCKET_PREFIX = "mainMacLedger:bucket:";
+const MAIN_MAC_TOTAL_KEY = "mainMacLedger:total";
+const MAIN_MAC_COMMENT_PREFIX = "mainMacComment:";
+
+function collectMainMacBucket(buckets, mac) {
+  const key = MAIN_MAC_BUCKET_PREFIX + mac.slice(-2);
+  if (!buckets.has(key)) buckets.set(key, new Set());
+  buckets.get(key).add(mac);
+}
+
+function mainMacLedgerMarker(snapshot) {
+  return `mainMacLedger:final:${snapshot.id}:${Number(snapshot.dataRevision || 0)}`;
+}
+
+async function mergeMainMacBuckets(store, buckets) {
+  const changes = await Promise.all([...buckets].map(async ([key, additions]) => {
+    const saved = await requestResult(store.get(key));
+    const existing = new Set(saved?.value || []);
+    const before = existing.size;
+    for (const mac of additions) existing.add(mac);
+    if (existing.size > before) store.put({ key, value: [...existing] });
+    return existing.size - before;
+  }));
+  const added = changes.reduce((total, count) => total + count, 0);
+  if (!added) return;
+  const total = await requestResult(store.get(MAIN_MAC_TOTAL_KEY));
+  store.put({ key: MAIN_MAC_TOTAL_KEY, value: Number(total?.value || 0) + added });
+}
+
+function archivedMainMacBuckets(records) {
+  const buckets = new Map();
+  for (const item of records) {
+    if (!item?.key?.startsWith(MAIN_MAC_BUCKET_PREFIX) || !Array.isArray(item.value)) continue;
+    for (const value of item.value) {
+      const mac = normalizeMac(value);
+      if (mac) collectMainMacBucket(buckets, mac);
+    }
+  }
+  return buckets;
+}
+
 const ARCHIVE_STREAM_BUFFER_CHARS = 64 * 1024;
 const ARCHIVE_RECORD_STAGE_BATCH_SIZE = 5_000;
 const ARCHIVE_RECORD_STAGE_MAX_BATCH_SIZE = 10_000;
@@ -1679,7 +1721,23 @@ export class Database {
       snapshots = records.items;
     }
     if (!finalOnly) return snapshots;
-    if (verifyFinalIntegrity) {
+    if (verifyFinalIntegrity === "keys") {
+      for (let offset = 0; offset < snapshots.length; offset += 100) {
+        const check = db.transaction("snapshotChunks", "readonly");
+        const complete = transactionDone(check);
+        const store = check.objectStore("snapshotChunks");
+        await Promise.all(snapshots.slice(offset, offset + 100).map(async (metadata) => {
+          if (this.finalSnapshotIntegrityCache.has(metadata.id)) return;
+          let layout;
+          try { layout = snapshotChunkLayout(metadata); }
+          catch { this.finalSnapshotIntegrityCache.set(metadata.id, false); return; }
+          if (!layout.chunkCount) return;
+          const count = await requestResult(store.count(IDBKeyRange.bound([metadata.id, 0], [metadata.id, layout.chunkCount - 1])));
+          if (count !== layout.chunkCount) this.finalSnapshotIntegrityCache.set(metadata.id, false);
+        }));
+        await complete;
+      }
+    } else if (verifyFinalIntegrity) {
       const hidden = skipArchivedIntegrity ? (await this.analyticsSnapshotCatalog([])).hidden : null;
       for (const metadata of snapshots) {
         const id = String(metadata?.id || "");
@@ -5200,6 +5258,7 @@ export class Database {
       });
     }
     const initialChunkCount = metadata.chunkCount;
+    const mainMacBuckets = new Map();
     // Preserve source order while releasing an opt-in disposable output array
     // by clearing consumed slots instead of shifting the remaining records.
     for (let position = 0; position < initialChunkCount; position += 1) {
@@ -5252,6 +5311,7 @@ export class Database {
       chunkStore.put({ snapshotId: id, index: chunkIndex, devices: cleanChunk });
       const roomOffsets = new Map();
       for (let offset = 0; offset < cleanChunk.length; offset += 1) {
+        if (resolvedSnapshotType === FINAL_SNAPSHOT_TYPE) observeMainMacs(cleanChunk[offset], (mac) => collectMainMacBucket(mainMacBuckets, mac));
         for (const roomKey of snapshotRoomIndexKeys(cleanChunk[offset])) {
           if (!roomOffsets.has(roomKey)) roomOffsets.set(roomKey, []);
           roomOffsets.get(roomKey).push(offset);
@@ -5398,7 +5458,12 @@ export class Database {
         cursor.continue();
       };
     });
-    if (activate) tx.objectStore("settings").put({ key: "activeSnapshotId", value: id });
+    const settings = tx.objectStore("settings");
+    if (mainMacBuckets.size || metadata.mainUniqueMacs != null) {
+      await mergeMainMacBuckets(settings, mainMacBuckets);
+      settings.put({ key: mainMacLedgerMarker(metadata), value: [...mainMacBuckets.values()].reduce((total, bucket) => total + bucket.size, 0) });
+    }
+    if (activate) settings.put({ key: "activeSnapshotId", value: id });
     tx.objectStore("settings").put({ key: "analyticsRevision", value: Date.now() });
       await done;
       reportProgress({ phase: "complete", completedDevices: finalDeviceCount, totalDevices: finalDeviceCount, chunkIndex: initialChunkCount, chunkCount: initialChunkCount });
@@ -7456,6 +7521,68 @@ export class Database {
     await transactionDone(tx);
   }
 
+  async knownMainMacCount() {
+    return this.getSetting(MAIN_MAC_TOTAL_KEY, 0);
+  }
+
+  async mainMacLedgerProgress(snapshots) {
+    const db = await this.open();
+    const tx = db.transaction("settings", "readonly");
+    const done = transactionDone(tx);
+    const store = tx.objectStore("settings");
+    const records = await Promise.all(snapshots.map((snapshot) => requestResult(store.get(mainMacLedgerMarker(snapshot)))));
+    await done;
+    return records.map((record) => record?.value ?? null);
+  }
+
+  async indexMainMacSnapshot(snapshot) {
+    const key = mainMacLedgerMarker(snapshot);
+    const previous = await this.getSetting(key, undefined);
+    if (Number.isSafeInteger(previous) || previous === false) return previous;
+    const buckets = new Map();
+    let provenance = snapshot.mainUniqueMacs != null;
+    await this.forEachSnapshotChunk(snapshot.id, (chunk) => {
+      for (const device of chunk) {
+        if (observeMainMacs(device, (mac) => collectMainMacBucket(buckets, mac))) provenance = true;
+      }
+    });
+    const count = provenance ? [...buckets.values()].reduce((total, bucket) => total + bucket.size, 0) : false;
+    const db = await this.open();
+    const tx = db.transaction("settings", "readwrite");
+    const done = transactionDone(tx);
+    const store = tx.objectStore("settings");
+    await mergeMainMacBuckets(store, buckets);
+    store.put({ key, value: count });
+    await done;
+    return count;
+  }
+
+  async mainMacComments() {
+    const db = await this.open();
+    const tx = db.transaction("settings", "readonly");
+    const done = transactionDone(tx);
+    const entries = new Map();
+    const range = IDBKeyRange.bound(MAIN_MAC_COMMENT_PREFIX, MAIN_MAC_COMMENT_PREFIX + "\uffff");
+    const request = tx.objectStore("settings").openCursor(range);
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) return;
+      if (typeof cursor.value?.value === "string" && cursor.value.value) entries.set(cursor.key.slice(MAIN_MAC_COMMENT_PREFIX.length), cursor.value.value.slice(0, 1000));
+      cursor.continue();
+    };
+    await done;
+    return entries;
+  }
+
+  async saveMainMacComment(mac, value) {
+    const normalized = normalizeMac(mac);
+    if (!normalized) throw new Error("Для комментария нужен корректный MAC");
+    const comment = String(value || "").trim();
+    if (comment.length > 1000) throw new Error("Комментарий длиннее 1000 символов");
+    await this.setSetting(MAIN_MAC_COMMENT_PREFIX + normalized, comment);
+    return comment;
+  }
+
   async recordLegacySqliteImportSource(record) {
     if (!record || typeof record.importId !== "string" || !record.importId || typeof record.sourceIdbName !== "string" || !record.sourceIdbName) {
       throw new TypeError("Метаданные SQLite-источника имеют неверный формат");
@@ -8874,9 +9001,11 @@ export class Database {
           }));
         } else {
           const ipMappingMerges = [];
+          if (collection === "settings") await mergeMainMacBuckets(store, archivedMainMacBuckets(page.map(({ value }) => value)));
           for (const { value: item } of page) {
             const key = keyFor(item);
             if (key === null || key === undefined || key === false) continue;
+            if (collection === "settings" && (key === MAIN_MAC_TOTAL_KEY || key.startsWith(MAIN_MAC_BUCKET_PREFIX))) continue;
             if (collection === "settings" && key === "ipAddressMappings") {
               ipMappingMerges.push((async () => {
                 const existing = await requestResult(store.get(key));
@@ -9698,7 +9827,9 @@ export class Database {
       }
     }
     const settingsStore = tx.objectStore("settings");
+    await mergeMainMacBuckets(settingsStore, archivedMainMacBuckets(archive.settings || []));
     for (const item of archive.settings || []) {
+      if (item?.key === MAIN_MAC_TOTAL_KEY || item?.key?.startsWith(MAIN_MAC_BUCKET_PREFIX)) continue;
       if (item?.key && !(await requestResult(settingsStore.get(item.key)))) settingsStore.put(item);
     }
     const modelStore = tx.objectStore("knownModels");
@@ -9819,6 +9950,7 @@ export class Database {
     const counts = {};
     let pendingRecordCollection = "";
     let pendingRecordEntries = [];
+    let pendingPreviewChunks = [];
     const savePage = async (collection, entries) => {
       if (!entries.length) return;
       const db = await this.open();
@@ -9979,15 +10111,26 @@ export class Database {
         if (pendingRecordEntries.length >= recordBatchSize) await flushRecordEntries();
       }
     };
+    const flushPreviewChunks = async () => {
+      if (!pendingPreviewChunks.length) return;
+      const entries = pendingPreviewChunks;
+      pendingPreviewChunks = [];
+      await savePage("snapshotChunks", entries);
+    };
     try {
       for await (const event of events) {
         throwIfAborted();
         if (event?.type !== "records") await flushRecordEntries();
+        if (event?.type !== "snapshotChunk") await flushPreviewChunks();
         if (event?.type === "snapshotChunk") {
           if (!Array.isArray(event.devices) || !Number.isInteger(event.ordinal) || !Number.isInteger(event.index)) throw new Error("Некорректный чанк устройств архива");
           deviceCount += event.devices.length;
           if (deviceCount > MAX_ARCHIVE_RECORDS) throw new Error("Архив превышает допустимое число записей устройств");
-          await savePage("snapshotChunks", [{ key: [event.ordinal, event.index], value: { stageKey: event.ordinal, index: event.index, devices: event.devices } }]);
+          const entry = { key: [event.ordinal, event.index], value: { stageKey: event.ordinal, index: event.index, devices: event.devices } };
+          if (analyticsPreviewName) {
+            pendingPreviewChunks.push(entry);
+            if (pendingPreviewChunks.length >= 8) await flushPreviewChunks();
+          } else await savePage("snapshotChunks", [entry]);
           continue;
         }
         if (event?.type === "snapshot") {
@@ -10261,6 +10404,7 @@ export class Database {
         onProgress({ stage: "staging", collection, recordsProcessed: counts[collection], totalRecords: 0 });
       }
       await flushRecordEntries();
+      await flushPreviewChunks();
       if (allowDuplicateInventoryIds) counts.inventory = uniqueInventoryRecordCount;
       if (counts.oui) counts.oui = uniqueOuiRecordCount;
       if (sourceFileBuild) throw new Error("Архив завершился до конца оригинала исходного файла");

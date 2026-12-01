@@ -1731,8 +1731,8 @@ test("Inventory result pages expose the full reference page-size choices up to 1
 
 test("Final comparison selectors update before expensive Inventory and MAC refreshes", () => {
   const app = readFileSync("src/app.js", "utf8");
-  const refresh = app.slice(app.indexOf("async function refreshDatabaseState("), app.indexOf("\nasync function renderLocalArchiveList()"));
-  assert.match(refresh, /state\.snapshotMetadata = await database\.listSnapshots\([\s\S]*?await refreshAnalyticsSnapshotScope\(\);[\s\S]*?if \(\$\("\.nav-button\.active"\)\?\.dataset\.view === "analytics"\) \{\s*renderAnalytics\(false\)\.catch\(showError\);\s*\}[\s\S]*?await renderDeviceTable\(\);\s*await renderMacOptions\(\)/);
+  const refresh = app.slice(app.indexOf("async function refreshDatabaseState("), app.indexOf("\nasync function renderLocalArchiveList("));
+  assert.match(refresh, /state\.snapshotMetadata = await database\.listSnapshots\([\s\S]*?await refreshAnalyticsSnapshotScope\(\);[\s\S]*?if \(\$\("\.nav-button\.active"\)\?\.dataset\.view === "analytics"\) \{\s*renderAnalytics\(false\)\.catch\(showError\);\s*\}[\s\S]*?await renderDeviceTable\(\);\s*if \(startup\) return;\s*await renderMacOptions\(\)/);
   assert.match(app, /async function refreshAnalyticsSnapshotScope\([\s\S]*?renderSnapshotSelectors\(\);\s*return true;/);
   assert.match(refresh, /state\.snapshotTimeCache\.clear\(\)/);
   assert.doesNotMatch(refresh, /new Map\(state\.snapshotMetadata\.map/);

@@ -1,6 +1,6 @@
 import { tsvQuote } from "./core/csv-cell.js";
 import { aggregateSnapshotHistory, buildAnalyticsPairFromChunks, buildSnapshotTotalSeries, collectPresenceTransitions, createUniqueAnalyticsDeviceFilter, defaultSnapshotSelection, releaseDashboardCurrentDevices, snapshotHistorySignature } from "./core/analytics.js";
-import { MAIN_MAC_ABSENCE_WINDOW, mainMacAbsenceReport } from "./core/main-mac-absence.js";
+import { MAIN_MAC_ABSENCE_WINDOW, mainAbsenceExportSheets, mainMacAbsenceReport } from "./core/main-mac-absence.js";
 import { selectArchiveSnapshotIds } from "./core/portable-archive.js";
 import { createDashboardDeviceMatcher, dashboardFilterOptions, dashboardStatusForKpi } from "./core/dashboard-filter.js";
 import { buildDashboardFleetSeries } from "./core/dashboard-fleet.js";
@@ -1824,7 +1824,7 @@ async function refreshAnalyticsSnapshotScope(includeArchives = state.showArchive
   return true;
 }
 
-async function refreshDatabaseState({ synchronizeArchive = true, verifyFinalIntegrity = true } = {}) {
+async function refreshDatabaseState({ synchronizeArchive = true, verifyFinalIntegrity = true, startup = false } = {}) {
   invalidateAnalyticsRequests();
   state.analytics = null;
   state.analyticsComparisonPageCache.clear();
@@ -1863,6 +1863,7 @@ async function refreshDatabaseState({ synchronizeArchive = true, verifyFinalInte
     renderAnalytics(false).catch(showError);
   }
   await renderDeviceTable();
+  if (startup) return;
   await renderMacOptions();
   await renderIpMappings();
   await renderLocalArchiveList(true);
@@ -5586,8 +5587,53 @@ function clearDashboardRoomChangeIndex(index) {
   return database.clearAnalyticsAggregateQuery(index.queryId).catch(() => {});
 }
 
+const mainMacLedgerJobs = new WeakMap();
+
+function updateDashboardKnownMainMacs() {
+  const scope = state.analyticsSnapshotScope;
+  const running = mainMacLedgerJobs.get(scope);
+  if (running) return running;
+  const job = (async () => {
+    const latest = scope.snapshots.at(-1);
+    const catalog = new Map(state.snapshotMetadata.map((snapshot) => [snapshot.id, snapshot]));
+    for (const snapshot of scope.snapshots) catalog.set(snapshot.id, snapshot);
+    const snapshots = [...catalog.values()].reverse();
+    const host = $("#dashboardKnownMainMacs");
+    let latestCount = latest?.mainUniqueMacs ?? null;
+    const paint = async (calculating) => {
+      const historical = await database.knownMainMacCount();
+      if (state.analyticsSnapshotScope !== scope) return;
+      const number = (value) => value == null ? "—" : value.toLocaleString("ru-RU");
+      host.textContent = `Устройства · все известные MAC / последний Main · ${number(historical)} / ${number(latestCount)}${calculating ? " · пополняю счётчик по сохранённой истории…" : ""}`;
+    };
+    await paint(snapshots.length > 0);
+    let indexed = 0;
+    for (let offset = 0; offset < snapshots.length; offset += 100) {
+      if (state.analyticsSnapshotScope !== scope) return;
+      const page = snapshots.slice(offset, offset + 100);
+      const counts = await database.mainMacLedgerProgress(page);
+      for (const [index, snapshot] of page.entries()) {
+        if (state.analyticsSnapshotScope !== scope) return;
+        try {
+          const count = counts[index] ?? await database.indexMainMacSnapshot(snapshot);
+          if (snapshot.id === latest?.id && latestCount == null && Number.isSafeInteger(count)) latestCount = count;
+          if (counts[index] == null) indexed += 1;
+          if (indexed && indexed % 5 === 0 && counts[index] == null) await paint(true);
+        } catch (error) {
+          if (error?.code !== "SNAPSHOT_INTEGRITY") throw error;
+        }
+      }
+    }
+    await paint(false);
+  })();
+  mainMacLedgerJobs.set(scope, job);
+  job.catch(() => mainMacLedgerJobs.delete(scope));
+  return job;
+}
+
 async function renderAnalytics(force = false) {
   analyticsIdleScheduler.cancel();
+  updateDashboardKnownMainMacs().catch(showError);
   const fallbackAnalytics = usableAnalyticsFallback(state.analytics);
   $("#analyticsHistoryFallback").hidden = true;
   $("#analyticsHistoryFallback").textContent = "";
@@ -9572,7 +9618,7 @@ async function importLegacyPyQtSettings(file) {
 
 async function importPortableArchiveFile(file, { targetDatabase = database, header: knownHeader = null } = {}) {
   if (file.size > MAX_PORTABLE_ARCHIVE_BYTES) throw new Error("Архив больше допустимого размера 4 ГиБ");
-  const header = knownHeader || await inspectPortableArchiveHeader(file);
+  const header = knownHeader || await inspectPortableArchiveHeader(file, { stopAfterHeader: true });
   await targetDatabase.importArchiveEvents(header, readPortableArchiveEvents(file, {
     sourceFormat: header.sourceFormat || "",
     onProgress: ({ collection, recordsRead }) => progress(15, `${collection}: ${recordsRead.toLocaleString("ru-RU")} записей`, "Импорт архива"),
@@ -9599,9 +9645,10 @@ async function setAnalyticsArchiveFiles(files) {
     for (const [index, file] of files.entries()) {
       if (file.size > MAX_PORTABLE_ARCHIVE_BYTES) throw new Error(`Архив «${file.name}» больше 4 ГиБ`);
       status.textContent = `Чтение ${index + 1} из ${files.length} · ${file.name}`;
-      const header = await inspectPortableArchiveHeader(file);
+      const header = await inspectPortableArchiveHeader(file, { stopAfterHeader: true });
       const archive = await database.importArchiveEvents(header, readPortableArchiveEvents(file, {
         sourceFormat: header.sourceFormat || "",
+        analyticsOnly: true,
       }), { analyticsPreviewName: file.name });
       selected.push(archive.id);
     }
@@ -9651,32 +9698,50 @@ async function openMainAbsenceDialog() {
   const scope = state.analyticsSnapshotScope;
   const dialog = $("#detailsDialog");
   const title = `MAC, отсутствующие в последних ${MAIN_MAC_ABSENCE_WINDOW} Main`;
-  showDialog(dialog, title, '<p data-main-absence-progress role="status">Проверяю сохранённые Main…</p>');
-  const progressElement = dialog.querySelector("[data-main-absence-progress]");
-  const current = () => dialog.open && state.analyticsSnapshotScope === scope && progressElement.isConnected;
-  let report = mainAbsenceCache?.scope === scope ? mainAbsenceCache.report : null;
-  if (!report) {
-    report = await mainMacAbsenceReport(scope.snapshots, (id, visit) => database.forEachSnapshotChunk(id, visit), {
-      isCurrent: current,
-      onProgress: (processed, total) => { progressElement.textContent = `Проверено снимков · ${processed} из ${total}`; },
-    });
-    if (!report || !current()) return;
-    mainAbsenceCache = { scope, report };
-  }
-  if (!current()) return;
+  showDialog(dialog, title, '<form class="toolbar" data-main-absence-period><label>С даты<input name="from" type="date"></label><label>По дату<input name="to" type="date"></label><button class="button primary" type="submit">Применить период</button></form><p class="muted">Последние пять Main берутся из выбранного периода. Более ранние снимки помогают найти последнее появление MAC.</p><div data-main-absence-result></div>');
+  const form = dialog.querySelector("[data-main-absence-period]");
+  const target = dialog.querySelector("[data-main-absence-result]");
+  let generation = 0;
+  const load = async () => {
+    const revision = ++generation;
+    const current = () => dialog.open && state.analyticsSnapshotScope === scope && form.isConnected && revision === generation;
+    const period = { from: form.elements.from.value, to: form.elements.to.value };
+    const signature = JSON.stringify(period);
+    target.innerHTML = '<p data-main-absence-progress role="status">Проверяю сохранённые Main…</p>';
+    const progressElement = target.firstElementChild;
+    let report = mainAbsenceCache?.scope === scope && mainAbsenceCache.signature === signature ? mainAbsenceCache.report : null;
+    if (!report) {
+      report = await mainMacAbsenceReport(scope.snapshots, (id, visit) => database.forEachSnapshotChunk(id, visit), {
+        ...period, isCurrent: current,
+        onProgress: (processed, total) => { progressElement.textContent = `Проверено снимков · ${processed} из ${total}`; },
+      });
+      if (!report || !current()) return;
+      mainAbsenceCache = { scope, signature, report };
+    }
+    const comments = await database.mainMacComments();
+    if (current()) renderMainAbsenceReport(target, report, scope, period, comments);
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    load().catch((error) => { target.textContent = error.message; });
+  });
+  await load();
+}
+
+function renderMainAbsenceReport(target, report, scope, period, comments) {
   const incompleteRecent = report.unknown.filter(({ recent }) => recent);
-  const target = dialog.querySelector("[data-dialog-content]");
-  if (report.available <= MAIN_MAC_ABSENCE_WINDOW || incompleteRecent.length) {
+  if (!report.sufficient || incompleteRecent.length) {
     target.textContent = incompleteRecent.length
       ? `В ${incompleteRecent.length} из последних пяти снимков нельзя подтвердить состав Main. Подтяните архивы с сохранёнными данными Main.`
       : `Доступно снимков · ${report.available}. Для отчёта нужны пять последних снимков и хотя бы один более ранний. Можно подтянуть архивы.`;
     return;
   }
-  target.innerHTML = `<p data-main-absence-total></p>${report.unknown.length ? '<p class="notice">Часть более ранних снимков без подтверждённого состава Main. Даты последних появлений указаны по подтверждённым данным.</p>' : ""}<label>Поиск<input type="search" data-main-absence-search placeholder="MAC, модель, IP, адрес, помещение"></label><div class="table-scroll"><table class="data-table"><thead><tr><th>MAC</th><th>Устройство</th><th>IP устройства</th><th>Адрес</th><th>Помещение</th><th>Последний Main</th><th>${report.unknown.length ? "Нет в последних пяти" : "Нет подряд"}</th><th>Наблюдений в Main</th></tr></thead><tbody data-main-absence-rows></tbody></table></div><div class="action-row"><button type="button" class="button secondary" data-main-absence-prev>Назад</button><button type="button" class="button secondary" data-main-absence-next>Дальше</button></div>`;
+  target.innerHTML = `<p data-main-absence-total></p>${report.unknown.length ? '<p class="notice">Часть более ранних снимков без подтверждённого состава Main. Даты последних появлений указаны по подтверждённым данным.</p>' : ""}<div class="toolbar"><label>Поиск<input type="search" data-main-absence-search placeholder="MAC, модель, IP, адрес, помещение"></label><button type="button" class="button secondary" data-main-absence-export>Выгрузить XLSX</button></div><div class="table-scroll"><table class="data-table"><thead><tr><th>MAC</th><th>Устройство</th><th>IP устройства</th><th>Адрес</th><th>Помещение</th><th>Последний Main</th><th>Первый пропуск Main</th><th>${report.unknown.length ? "Нет в последних пяти" : "Нет подряд"}</th><th>Наблюдений в Main</th><th>Комментарий</th></tr></thead><tbody data-main-absence-rows></tbody></table></div><div class="action-row"><button type="button" class="button secondary" data-main-absence-prev>Назад</button><button type="button" class="button secondary" data-main-absence-next>Дальше</button></div>`;
   const search = target.querySelector("[data-main-absence-search]");
   const rows = target.querySelector("[data-main-absence-rows]");
   const previous = target.querySelector("[data-main-absence-prev]");
   const next = target.querySelector("[data-main-absence-next]");
+  const exportButton = target.querySelector("[data-main-absence-export]");
   const pageSize = 100;
   let offset = 0;
   let matches = report.rows;
@@ -9686,10 +9751,12 @@ async function openMainAbsenceDialog() {
     rows.innerHTML = selected.map((device, position) => {
       const description = [device.manufacturer || device.vendor, device.model, device.deviceType].filter(Boolean).join(" · ");
       const seenAt = device.lastSeen ? new Date(device.lastSeen).toLocaleString("ru-RU") : "—";
-      return `<tr><td><button class="link-button" type="button" data-main-absence-detail="${offset + position}" aria-expanded="false">${escapeHtml(device.mac)}</button></td><td>${escapeHtml(description || "—")}</td><td>${escapeHtml(device.ip || "—")}</td><td class="churn-location">${escapeHtml(device.address || device.physicalAddress || "—")}</td><td>${escapeHtml(device.room || "—")}</td><td>${escapeHtml(seenAt)}<br>${escapeHtml(device.snapshotName || "")}</td><td>${report.unknown.length ? MAIN_MAC_ABSENCE_WINDOW : device.missingSnapshots}</td><td>${device.appearances}</td></tr><tr hidden><td colspan="8"></td></tr>`;
+      const missedAt = device.firstMissing?.createdAt ? new Date(device.firstMissing.createdAt).toLocaleString("ru-RU") : "—";
+      return `<tr><td><button class="link-button" type="button" data-main-absence-detail="${offset + position}" aria-expanded="false">${escapeHtml(device.mac)}</button></td><td>${escapeHtml(description || "—")}</td><td>${escapeHtml(device.ip || "—")}</td><td class="churn-location">${escapeHtml(device.address || device.physicalAddress || "—")}</td><td>${escapeHtml(device.room || "—")}</td><td>${escapeHtml(seenAt)}<br>${escapeHtml(device.snapshotName || "")}</td><td>${escapeHtml(missedAt)}<br>${escapeHtml(device.firstMissing?.name || "")}</td><td>${report.unknown.length ? MAIN_MAC_ABSENCE_WINDOW : device.missingSnapshots}</td><td>${device.appearances}</td><td data-main-absence-comment>${escapeHtml(comments.get(device.mac) || "—")}</td></tr><tr hidden><td colspan="10"></td></tr>`;
     }).join("");
     previous.disabled = offset === 0;
     next.disabled = offset + pageSize >= matches.length;
+    exportButton.disabled = !matches.length;
   };
   search.addEventListener("input", () => {
     offset = 0;
@@ -9699,26 +9766,46 @@ async function openMainAbsenceDialog() {
   });
   previous.addEventListener("click", () => { offset -= pageSize; paint(); });
   next.addEventListener("click", () => { offset += pageSize; paint(); });
+  exportButton.addEventListener("click", () => (async () => {
+    const sheets = mainAbsenceExportSheets(matches, new Map(comments), { ...period, incompleteHistory: report.unknown.length > 0 });
+    await downloadReadableStream(`absent-main-mac-${period.to || new Date().toISOString().slice(0, 10)}.xlsx`, createXlsxWorkbookStream(sheets),
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Отчёт по отсутствующим MAC");
+  })().catch(showError));
   rows.addEventListener("click", (event) => {
     const button = event.target.closest("[data-main-absence-detail]");
     if (!button) return;
-    const detail = button.closest("tr").nextElementSibling;
+    const row = button.closest("tr");
+    const detail = row.nextElementSibling;
     const device = matches[Number(button.dataset.mainAbsenceDetail)];
     detail.hidden = !detail.hidden;
     button.setAttribute("aria-expanded", String(!detail.hidden));
     if (detail.hidden || detail.dataset.loaded) return;
     const cell = detail.firstElementChild;
-    cell.textContent = "Чтение последней записи из Main…";
+    cell.innerHTML = `<form class="toolbar" data-main-absence-note><label>Комментарий<textarea name="comment" maxlength="1000">${escapeHtml(comments.get(device.mac) || "")}</textarea></label><button class="button secondary" type="submit">Сохранить комментарий</button><span data-main-absence-note-status role="status"></span></form><div data-main-absence-original>Чтение последней записи из Main…</div>`;
+    const note = cell.querySelector("[data-main-absence-note]");
+    const originalHost = cell.querySelector("[data-main-absence-original]");
+    detail.dataset.loaded = "true";
+    note.addEventListener("submit", (submit) => {
+      submit.preventDefault();
+      const save = note.querySelector("button");
+      save.disabled = true;
+      database.saveMainMacComment(device.mac, note.elements.comment.value).then((value) => {
+        comments.set(device.mac, value);
+        row.querySelector("[data-main-absence-comment]").textContent = value || "—";
+        note.querySelector("[data-main-absence-note-status]").textContent = "Сохранён";
+      }).catch(showError).finally(() => { save.disabled = false; });
+    });
+    let found = false;
     database.forEachSnapshotChunk(device.snapshotId, (chunk) => {
       if (!detail.isConnected || scope !== state.analyticsSnapshotScope) return false;
       const original = chunk.find((row) => (row.mainMacs || [row.mac]).some((mac) => normalizeMac(mac) === device.mac)
         && (row.source === "Main" || row.sources?.includes("Main") || row.mainMacs?.length));
       if (!original) return;
-      cell.innerHTML = `<button type="button" class="button secondary" data-open-mac-dialog="${escapeHtml(device.mac)}">Хронология MAC</button>${deviceTable([{ ...original, mac: device.mac }], { columnConfig: state.inventoryColumnConfig, wrapAddresses: true })}`;
-      detail.dataset.loaded = "true";
+      originalHost.innerHTML = `<button type="button" class="button secondary" data-open-mac-dialog="${escapeHtml(device.mac)}">Хронология MAC</button>${deviceTable([{ ...original, mac: device.mac }], { columnConfig: state.inventoryColumnConfig, wrapAddresses: true })}`;
+      found = true;
       return false;
     }).then(() => {
-      if (!detail.dataset.loaded) cell.textContent = "Последняя запись устройства недоступна.";
+      if (!found) originalHost.textContent = "Последняя запись устройства недоступна.";
     }).catch(showError);
   });
   paint();
@@ -9938,10 +10025,19 @@ function renderSnapshotList() {
   $("#snapshotHistoryNextButton").disabled = !result.hasNext;
 }
 
+async function rememberMainMacsBeforeDeletion(selected = null) {
+  for (const snapshot of state.snapshotMetadata) {
+    if (selected && !selected.has(snapshot.id)) continue;
+    try { await database.indexMainMacSnapshot(snapshot); }
+    catch (error) { if (error?.code !== "SNAPSHOT_INTEGRITY") throw error; }
+  }
+}
+
 async function deleteSelectedFinals() {
   const ids = [...state.uploadHistory.selectedIds];
   if (!ids.length) return;
   if (!globalThis.confirm(`Удалить ${ids.length} отмеченных снимок объединения вместе с их историей, оригиналами файлов и аналитическими данными? Накопительный Inventory сохранится.`)) return;
+  await rememberMainMacsBeforeDeletion(new Set(ids));
   const result = await database.deleteSnapshots(ids);
   state.uploadHistory.selectedIds.clear();
   state.uploadHistory.results = null;
@@ -9955,6 +10051,7 @@ async function deleteSelectedFinals() {
 async function clearFinalHistory() {
   if (!state.snapshotMetadata.length) return;
   if (!globalThis.confirm(`Удалить все ${state.snapshotMetadata.length} снимок объединения, их историю, исходные файлы и аналитические индексы? Inventory, пользовательские правила и настройки останутся.`)) return;
+  await rememberMainMacsBeforeDeletion();
   const result = await database.deleteFinalSnapshots();
   state.uploadHistory.selectedIds.clear();
   state.uploadHistory.results = null;
@@ -12491,8 +12588,6 @@ async function bootstrap() {
   initializeOptionalHostConnection();
   await loadExternalVendorApiSettings();
   await loadNotificationApiSettings();
-  await database.clearExpiredAnalyticsAggregateQueries("switch-ip-report:").catch(showError);
-  await database.clearExpiredAnalyticsAggregateQueries("final-device-stage:", Date.now() - 60 * 60 * 1000).catch(showError);
   await initializeEngineeringMode();
   await restoreWorkspaceState();
   await loadAnalyticsDashboardSettings();
@@ -12540,13 +12635,12 @@ async function bootstrap() {
   applyTheme(resolveThemeChoice(databaseTheme, localTheme, importedLegacyTheme
     ? importedLegacyTheme === "dark"
     : matchMedia("(prefers-color-scheme: dark)").matches));
-  await refreshDatabaseState({ synchronizeArchive: false, verifyFinalIntegrity: location.hash === "#analytics" });
+  await refreshDatabaseState({ synchronizeArchive: false, verifyFinalIntegrity: "keys", startup: true });
   if (finalRecovery.recovered && finalRecovery.snapshotId) {
     $("#databaseStatus").textContent += " · активный снимок объединения восстановлен";
   } else if (finalRecovery.unavailable) {
     $("#databaseStatus").textContent += " · активный снимок объединения недоступен";
   }
-  await restoreLegacyTaskSchedulers();
   $("#progressPanel").hidden = true;
   const requestedView = location.hash.slice(1);
   const allowedViews = workspaceStateOptions().views;
@@ -12557,15 +12651,16 @@ async function bootstrap() {
   document.documentElement.dataset.appReady = "true";
   bundledOuiInitialization = Promise.all([ensureBundledOui({ reportProgress: false }), loadBundledIeeeIndex()]);
   bundledOuiInitialization.catch(showError);
-  database.listSnapshots({ includeDiagnostics: false, finalOnly: true, catalogOnly: true, verifyFinalIntegrity: true, skipArchivedIntegrity: true })
-    .then(async (verified) => {
-      if (verified.length !== state.snapshotMetadata.length) {
-        await refreshDatabaseState({ synchronizeArchive: false });
-        if (finalRecovery.recovered && state.activeSnapshot?.id === finalRecovery.snapshotId) {
-          $("#databaseStatus").textContent += " · активный снимок объединения восстановлен";
-        }
-      }
-    }).catch(showError);
+  const maintenance = async () => {
+    await renderMacOptions();
+    await renderIpMappings();
+    await renderLocalArchiveList(true);
+    await refreshDataDirectoryControls();
+    await restoreLegacyTaskSchedulers();
+    await database.clearExpiredAnalyticsAggregateQueries("switch-ip-report:");
+    await database.clearExpiredAnalyticsAggregateQueries("final-device-stage:", Date.now() - 60 * 60 * 1000);
+  };
+  globalThis.setTimeout(() => maintenance().catch(showError), 0);
 }
 
 function initializeOptionalHostConnection() {
