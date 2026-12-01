@@ -6,7 +6,7 @@ import { normalizeOuiPrefix } from "../core/ieee-registry.js";
 import { inventoryColumnConfigFromLegacyPreferences } from "../core/inventory-columns.js";
 import { normalizeHistoryEnrichmentSettings, normalizeLegacyWorkspaceFiles } from "../core/history-enrichment-settings.js";
 import { assertBrowserHeapCapacity, assertBrowserHeapReserve, assertSharedStringCapacity, assertSourceFileCapacity, assertTableCapacity, assertZipDirectoryCapacity, assertZipDirectoryHeaderCapacity, IMPORT_LIMITS } from "../core/import-limits.js";
-import { PORTABLE_ARCHIVE_RECORD_COLLECTIONS } from "../core/portable-archive.js";
+import { EXTERNAL_ARCHIVE_MARKER_COLLECTION, PORTABLE_ARCHIVE_RECORD_COLLECTIONS } from "../core/portable-archive.js";
 
 const ZIP_CRC32_TABLE = Uint32Array.from({ length: 256 }, (_, initial) => {
   let crc = initial;
@@ -493,7 +493,7 @@ async function* delimitedRowBatches(file, { batchSize = 500, signal, onHeaders =
   }
 }
 
-async function* jsonTokens(file, encoding, signal) {
+async function* jsonTokenChunks(file, encoding, signal) {
   const decoder = textDecoder(encoding);
   let stringRaw = "";
   let inString = false;
@@ -527,6 +527,7 @@ async function* jsonTokens(file, encoding, signal) {
           const token = emitPrimitive();
           if (token) yield token;
         } else {
+          if (primitive.length >= IMPORT_LIMITS.cellCharacters) throw new SyntaxError("JSON: слишком длинное числовое значение");
           primitive += char;
           continue;
         }
@@ -538,31 +539,38 @@ async function* jsonTokens(file, encoding, signal) {
     }
   };
   for await (const bytes of fileByteChunks(file, 64 * 1024, signal)) {
-    for (const token of consume(decoder.decode(bytes, { stream: true }))) yield token;
+    yield consume(decoder.decode(bytes, { stream: true }));
   }
-  for (const token of consume(decoder.decode())) yield token;
+  yield consume(decoder.decode());
   if (inString) throw new SyntaxError("JSON содержит незакрытую строку");
-  if (primitive) yield { type: "value", value: JSON.parse(primitive) };
+  if (primitive) yield [{ type: "value", value: JSON.parse(primitive) }][Symbol.iterator]();
 }
 
 function jsonTokenReader(file, encoding, signal) {
-  const iterator = jsonTokens(file, encoding, signal)[Symbol.asyncIterator]();
-  let buffered = null;
-  return {
-    async close() { await iterator.return(); },
-    async peek() {
-      if (!buffered) buffered = await iterator.next();
-      return buffered.done ? null : buffered.value;
-    },
-    async take() {
-      if (buffered) {
-        const item = buffered;
-        buffered = null;
-        return item.done ? null : item.value;
+  const chunks = jsonTokenChunks(file, encoding, signal);
+  let chunk = null;
+  let ended = false;
+  const refill = async () => {
+    while (!ended) {
+      const next = await chunks.next();
+      if (next.done) {
+        ended = true;
+        break;
       }
-      const item = await iterator.next();
-      return item.done ? null : item.value;
-    },
+      chunk = next.value;
+      const item = chunk.next();
+      if (!item.done) return item.value;
+    }
+    return null;
+  };
+  const take = () => {
+    if (ended) return null;
+    const item = chunk?.next();
+    return item && !item.done ? item.value : refill();
+  };
+  return {
+    async close() { await chunks.return(); },
+    take,
   };
 }
 
@@ -574,74 +582,49 @@ function assertJsonNestingDepth(token, depth) {
   }
 }
 
-async function parseJsonValue(reader, first = undefined, depth = 0) {
-  const token = first === undefined ? await reader.take() : first;
-  if (!token) throw new SyntaxError("JSON неожиданно закончился");
-  assertJsonNestingDepth(token, depth);
-  if (token.type === "value" || token.type === "string") return token.value;
-  if (token.type === "[") {
-    const values = [];
-    let next = await reader.take();
-    if (next?.type === "]") return values;
-    while (next) {
-      values.push(await parseJsonValue(reader, next, depth + 1));
-      const separator = await reader.take();
-      if (separator?.type === "]") return values;
-      if (separator?.type !== ",") throw new SyntaxError("JSON: ожидалась запятая в массиве");
-      next = await reader.take();
+async function parseJsonValue(reader, first = undefined, collect = true) {
+  const stack = [];
+  let next = first === undefined ? reader.take() : first;
+  let root;
+  while (true) {
+    // Tokens are synchronous within a decoded block. Suspend only when the
+    // reader needs the next slice of the file.
+    const token = next instanceof Promise ? await next : next;
+    if (!token) throw new SyntaxError("JSON неожиданно закончился");
+    const frame = stack.at(-1);
+    if (frame && (token.type === frame.end) && (frame.state === "first" || frame.state === "separator")) {
+      stack.pop();
+      if (!stack.length) return root;
+    } else if (frame?.state === "separator") {
+      if (token.type !== ",") throw new SyntaxError("JSON: ожидалась запятая");
+      frame.state = frame.end === "}" ? "key" : "value";
+    } else if (frame?.state === "colon") {
+      if (token.type !== ":") throw new SyntaxError("JSON: ожидалось двоеточие после свойства");
+      frame.state = "value";
+    } else if (frame?.end === "}" && (frame.state === "key" || frame.state === "first")) {
+      if (token.type !== "string") throw new SyntaxError("JSON: ожидалось имя свойства");
+      frame.key = token.value;
+      frame.state = "colon";
+    } else {
+      const container = token.type === "[" || token.type === "{";
+      if (!container && token.type !== "value" && token.type !== "string") throw new SyntaxError("JSON: ожидалось значение");
+      assertJsonNestingDepth(token, stack.length);
+      const value = !collect ? undefined : token.type === "[" ? [] : token.type === "{" ? Object.create(null) : token.value;
+      if (!frame) root = value;
+      else {
+        if (collect && frame.end === "]") frame.value.push(value);
+        else if (collect) frame.value[frame.key] = value;
+        frame.state = "separator";
+      }
+      if (container) stack.push({ end: token.type === "[" ? "]" : "}", value, state: "first", key: "" });
+      else if (!frame) return root;
     }
-    throw new SyntaxError("JSON: не закрыт массив");
+    next = reader.take();
   }
-  if (token.type === "{") {
-    const value = Object.create(null);
-    let key = await reader.take();
-    if (key?.type === "}") return value;
-    while (key) {
-      if (key.type !== "string") throw new SyntaxError("JSON: ожидалось имя свойства");
-      if ((await reader.take())?.type !== ":") throw new SyntaxError("JSON: ожидалось двоеточие после свойства");
-      value[key.value] = await parseJsonValue(reader, undefined, depth + 1);
-      const separator = await reader.take();
-      if (separator?.type === "}") return value;
-      if (separator?.type !== ",") throw new SyntaxError("JSON: ожидалась запятая в объекте");
-      key = await reader.take();
-    }
-    throw new SyntaxError("JSON: не закрыт объект");
-  }
-  throw new SyntaxError("JSON: ожидалось значение");
 }
 
-async function skipJsonValue(reader, first = undefined, depth = 0) {
-  const token = first === undefined ? await reader.take() : first;
-  if (!token) throw new SyntaxError("JSON неожиданно закончился");
-  assertJsonNestingDepth(token, depth);
-  if (token.type === "value" || token.type === "string") return;
-  if (token.type === "[") {
-    let next = await reader.peek();
-    if (next?.type === "]") { await reader.take(); return; }
-    while (true) {
-      await skipJsonValue(reader, undefined, depth + 1);
-      const separator = await reader.take();
-      if (separator?.type === "]") return;
-      if (separator?.type !== ",") throw new SyntaxError("JSON: ожидалась запятая в массиве");
-      next = await reader.peek();
-      if (!next) throw new SyntaxError("JSON: не закрыт массив");
-    }
-  }
-  if (token.type === "{") {
-    let key = await reader.peek();
-    if (key?.type === "}") { await reader.take(); return; }
-    while (true) {
-      key = await reader.take();
-      if (key?.type !== "string") throw new SyntaxError("JSON: ожидалось имя свойства");
-      if ((await reader.take())?.type !== ":") throw new SyntaxError("JSON: ожидалось двоеточие после свойства");
-      await skipJsonValue(reader, undefined, depth + 1);
-      const separator = await reader.take();
-      if (separator?.type === "}") return;
-      if (separator?.type !== ",") throw new SyntaxError("JSON: ожидалась запятая в объекте");
-      if (!await reader.peek()) throw new SyntaxError("JSON: не закрыт объект");
-    }
-  }
-  throw new SyntaxError("JSON: ожидалось значение");
+function skipJsonValue(reader, first = undefined) {
+  return parseJsonValue(reader, first, false);
 }
 
 const SOURCE_FILE_ARCHIVE_CHUNK_BYTES = 192 * 1024;
@@ -776,7 +759,7 @@ async function* portableSnapshotEvents(reader, ordinal, signal, onProgress, firs
     if (separator?.type !== ",") throw new SyntaxError("JSON архива: ожидалась запятая в Final");
     key = await reader.take();
   }
-  if (!devicesFound || typeof metadata.id !== "string" || !metadata.id) throw new Error("Некорректная структура Final в архиве");
+  if (key?.type !== "}" || !devicesFound || typeof metadata.id !== "string" || !metadata.id) throw new Error("Некорректная структура Final в архиве");
   const suppliedDeviceCount = metadata.deviceCount;
   const suppliedChunkCount = metadata.chunkCount;
   if (suppliedDeviceCount !== undefined && Number(suppliedDeviceCount) !== deviceCount) throw new Error(`Архив Final ${metadata.id}: число устройств не совпадает`);
@@ -1111,13 +1094,18 @@ export async function* readPortableArchiveEvents(file, { batchSize = 128, signal
   let referenceCurrentDevices = 0;
   let referenceInvalidRows = 0;
   let referenceCurrentAnalysisPresent = false;
+  const expectedFormat = sourceFormat || "MAC_ANALYZER_NEXT_ARCHIVE";
+  const expectedVersion = sourceFormat ? 2 : 1;
   let key = await reader.take();
   if (key?.type === "}") throw new Error("Неподдерживаемый формат архива");
   while (key) {
     if (key.type !== "string" || (await reader.take())?.type !== ":") throw new SyntaxError("JSON архива: неверная структура корневого объекта");
     if (seen.has(key.value)) throw new Error(`Архив содержит повторное поле ${key.value}`);
     seen.add(key.value);
-    if (analyticsOnly && !["snapshots", "inventory", "history", "dataQualityReports", "format", "version", "exportedAt", "allDevices", "movementHistory"].includes(key.value)) {
+    if (key.value === "format" || key.value === "version") {
+      const expected = key.value === "format" ? expectedFormat : expectedVersion;
+      if (await parseJsonValue(reader) !== expected) throw new Error("Неподдерживаемый формат архива");
+    } else if (analyticsOnly && !["snapshots", "inventory", "history", "dataQualityReports", "exportedAt", "allDevices", "movementHistory"].includes(key.value)) {
       await skipJsonValue(reader);
     } else if (key.value === "snapshots") {
       if ((await reader.take())?.type !== "[") throw new Error("Некорректная структура архива: snapshots");
@@ -1126,10 +1114,11 @@ export async function* readPortableArchiveEvents(file, { batchSize = 128, signal
         while (next) {
           yield* portableSnapshotEvents(reader, snapshotOrdinal++, signal, onProgress, next, { sourceFormat, exportedAt });
           const separator = await reader.take();
-          if (separator?.type === "]") break;
+          if (separator?.type === "]") { next = separator; break; }
           if (separator?.type !== ",") throw new SyntaxError("JSON архива: ожидалась запятая между Final");
           next = await reader.take();
         }
+        if (next?.type !== "]") throw new SyntaxError("JSON архива: не закрыт массив snapshots");
       }
     } else if (sourceFormat === "mac-analyzer-full-json" && key.value === "exportedAt") {
       exportedAt = text(await parseJsonValue(reader));
@@ -1186,7 +1175,7 @@ export async function* readPortableArchiveEvents(file, { batchSize = 128, signal
         next = await reader.take();
       }
       if (next?.type !== "]") throw new SyntaxError("JSON архива: не закрыт массив legacyTaskQueueFiles");
-    } else if (PORTABLE_ARCHIVE_RECORD_COLLECTIONS.includes(key.value)) {
+    } else if (key.value === EXTERNAL_ARCHIVE_MARKER_COLLECTION || PORTABLE_ARCHIVE_RECORD_COLLECTIONS.includes(key.value)) {
       if ((await reader.take())?.type !== "[") throw new Error(`Некорректная структура архива: ${key.value}`);
       let next = await reader.take();
       let batch = [];
@@ -1214,6 +1203,7 @@ export async function* readPortableArchiveEvents(file, { batchSize = 128, signal
     if (separator?.type !== ",") throw new SyntaxError("JSON архива: ожидалась запятая в объекте");
     key = await reader.take();
   }
+  if (!key || !seen.has("format") || !seen.has("version")) throw new SyntaxError("JSON архива: неполный корневой объект");
   if (await reader.take()) throw new SyntaxError("JSON содержит данные после корневого объекта");
   if (sourceFormat === "mac-analyzer-full-json" && referenceCurrentAnalysisPresent) {
     const archiveStamp = exportedAt.replace(/\D/g, "");

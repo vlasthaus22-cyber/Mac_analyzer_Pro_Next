@@ -1945,6 +1945,7 @@ async function renderLocalArchiveList(reset = false) {
     await refreshAnalyticsSnapshotScope();
     $("#localArchiveStatus").textContent = archive?.externalFile ? "Метка архивирования снята." : "Локальный архив удалён.";
     await renderLocalArchiveList();
+    if (archive?.externalFile) synchronizeDataDirectoryArchive()?.catch(showError);
   })().catch(showError)));
 }
 
@@ -9509,7 +9510,7 @@ async function exportReferenceArchive() {
 async function importDatabase(file) {
   if (!file) return;
   if (file.size > MAX_PORTABLE_ARCHIVE_BYTES) throw new Error("Архив больше допустимого размера 4 ГиБ");
-  const header = await inspectPortableArchiveHeader(file);
+  const header = await inspectPortableArchiveHeader(file, { stopAfterHeader: true });
   if (header.sourceFormat === "mac-analyzer-full-json") {
     const confirmed = globalThis.confirm(
       "Архив MAC Analyzer Pro заменяет рабочую базу в исходной программе. Next откроет его в отдельной базе-профиле, сохранив текущую базу без изменений. Чтобы вернуться к текущим данным, используйте кнопку «Назад» или откройте исходную ссылку приложения. Продолжить?",
@@ -9531,10 +9532,12 @@ async function importDatabase(file) {
   }
   await importPortableArchiveFile(file, { header });
   state.analytics = null;
-  await refreshDatabaseState();
+  await database.recoverActiveSnapshot();
+  await refreshDatabaseState({ synchronizeArchive: false, verifyFinalIntegrity: "keys" });
   await restoreLegacyTaskSchedulers();
   startFinalAutoSave();
   finishProgress("База импортирована");
+  synchronizeDataDirectoryArchive()?.catch(showError);
 }
 
 async function importLegacySQLite(file, walFile = null) {
@@ -9650,10 +9653,25 @@ async function importLegacyPyQtSettings(file) {
 async function importPortableArchiveFile(file, { targetDatabase = database, header: knownHeader = null, preserveActiveSnapshot = false, reportProgress = true } = {}) {
   if (file.size > MAX_PORTABLE_ARCHIVE_BYTES) throw new Error("Архив больше допустимого размера 4 ГиБ");
   const header = knownHeader || await inspectPortableArchiveHeader(file, { stopAfterHeader: true });
+  let lastProgressUpdate = 0;
+  const report = (stage, collection, count, total = 0) => {
+    const now = performance.now();
+    if (now - lastProgressUpdate < 150) return;
+    lastProgressUpdate = now;
+    const suffix = total ? ` из ${total.toLocaleString("ru-RU")}` : "";
+    progress(null, `${collection ? `${collection} · ` : ""}${count.toLocaleString("ru-RU")}${suffix}`, "Импорт базы", stage);
+  };
+  if (reportProgress) progress(null, "Проверка и потоковое чтение файла…", "Импорт базы", "Чтение");
   await targetDatabase.importArchiveEvents(header, readPortableArchiveEvents(file, {
     sourceFormat: header.sourceFormat || "",
-    ...(reportProgress ? { onProgress: ({ collection, recordsRead }) => progress(15, `${collection}: ${recordsRead.toLocaleString("ru-RU")} записей`, "Импорт архива") } : {}),
-  }), { preserveActiveSnapshot });
+    ...(reportProgress ? { onProgress: ({ collection, recordsRead }) => report("Чтение", collection, recordsRead) } : {}),
+  }), {
+    preserveActiveSnapshot,
+    ...(reportProgress ? { onProgress: ({ stage, collection, recordsProcessed, totalRecords }) => {
+      if (stage === "validating") report("Проверка", collection, recordsProcessed, totalRecords);
+      if (stage === "restoring") report("Запись в базу", collection, recordsProcessed, totalRecords);
+    } } : {}),
+  });
   if (targetDatabase !== database) return header;
   state.legacyWorkspaceSources = normalizeLegacyWorkspaceFiles(await targetDatabase.getSetting("legacyAppSetting:sourceFiles", []));
   renderLegacyWorkspaceSources();
@@ -9725,6 +9743,7 @@ async function saveSelectedArchiveFile() {
   recordArchiveReceipt(`Архив «${savedName}» записан на диск`);
   $("#localArchiveStatus").textContent = `Сохранён архив «${savedName}» · снимков ${ids.length.toLocaleString("ru-RU")}.`;
   $("#localArchiveName").value = "";
+  synchronizeDataDirectoryArchive()?.catch(showError);
 }
 
 let mainAbsenceCache = null;

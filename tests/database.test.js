@@ -4448,16 +4448,34 @@ test("archive batch overrides may lower but never exceed production page limits"
   assert.throws(() => boundedArchiveBatchSize(4, 0), /maximum must be a positive safe integer/);
 });
 
-test("streamed archive restores Final chunks in bounded transactions after validating every chunk", async () => {
+test("streamed archive restores Final atomically with bounded reads and stages chunks in batches", async () => {
   const target = new Database(`portable-snapshot-chunk-batched-restore-${crypto.randomUUID()}`);
   const idb = await target.open();
   const nativeTransaction = idb.transaction.bind(idb);
   let restoring = false;
   let snapshotChunkWriteTransactions = 0;
+  let chunkStageTransactions = 0;
   idb.transaction = (stores, ...options) => {
     const names = Array.isArray(stores) ? stores : [stores];
     if (restoring && options[0] === "readwrite" && names.includes("snapshotChunks")) snapshotChunkWriteTransactions += 1;
-    return nativeTransaction(stores, ...options);
+    const tx = nativeTransaction(stores, ...options);
+    if (!restoring && options[0] === "readwrite" && names.includes("archiveRecords")) {
+      const objectStore = tx.objectStore.bind(tx);
+      let stagesChunks = false;
+      tx.objectStore = (name) => {
+        const store = objectStore(name);
+        const add = store.add.bind(store);
+        store.add = (record, ...args) => {
+          if (!stagesChunks && record.collection === "snapshotChunks") {
+            chunkStageTransactions += 1;
+            stagesChunks = true;
+          }
+          return add(record, ...args);
+        };
+        return store;
+      };
+    }
+    return tx;
   };
   const originalRestore = target.restoreLocalArchive.bind(target);
   target.restoreLocalArchive = async (...args) => {
@@ -4469,10 +4487,13 @@ test("streamed archive restores Final chunks in bounded transactions after valid
   async function* events({ omitLastChunk = false } = {}) {
     yield {
       type: "snapshot", ordinal: 0,
-      value: { id: "batched-snapshot", createdAt: "2026-10-24T10:00:00.000Z", deviceCount: chunkCount, chunkCount },
+      value: { id: "batched-snapshot", createdAt: "2026-10-24T10:00:00.000Z", deviceCount: (chunkCount - 1) * 500 + 1, chunkCount },
     };
     for (let index = 0; index < chunkCount - Number(omitLastChunk); index += 1) {
-      yield { type: "snapshotChunk", ordinal: 0, index, devices: [{ id: `device-${index}`, mac: `02:00:00:00:00:${index.toString(16).padStart(2, "0")}` }] };
+      yield { type: "snapshotChunk", ordinal: 0, index, devices: Array.from(
+        { length: index === chunkCount - 1 ? 1 : 500 },
+        (_, row) => ({ id: `device-${index}-${row}` }),
+      ) };
     }
   }
 
@@ -4484,8 +4505,9 @@ test("streamed archive restores Final chunks in bounded transactions after valid
   const chunks = await readStore(target, "snapshotChunks");
   assert.equal(chunks.length, chunkCount);
   assert.deepEqual(chunks.map(({ index, devices }) => [index, devices[0].id]),
-    Array.from({ length: chunkCount }, (_, index) => [index, `device-${index}`]));
-  assert.equal(snapshotChunkWriteTransactions, 2, "18 chunks restore in two bounded 16-chunk transactions instead of 18 per-chunk transactions");
+    Array.from({ length: chunkCount }, (_, index) => [index, `device-${index}-0`]));
+  assert.equal(chunkStageTransactions, 3, "18 chunks stage in three batches");
+  assert.equal(snapshotChunkWriteTransactions, 1, "snapshot metadata and all chunks share one atomic write transaction");
 
   const invalid = new Database(`portable-snapshot-chunk-batched-invalid-${crypto.randomUUID()}`);
   await assert.rejects(
@@ -4493,9 +4515,9 @@ test("streamed archive restores Final chunks in bounded transactions after valid
       { format: "MAC_ANALYZER_NEXT_ARCHIVE", version: 1 },
       events({ omitLastChunk: true }),
     ),
-    /отсутствует чанк batched-snapshot\/17/,
+    /отсутствует или неполон блок 18/,
   );
-  assert.deepEqual(await readStore(invalid, "snapshots"), [], "all chunks are checked before snapshot restoration begins");
+  assert.deepEqual(await readStore(invalid, "snapshots"), [], "bad last chunk rolls back the preceding writes");
   assert.deepEqual(await readStore(invalid, "snapshotChunks"), []);
 });
 

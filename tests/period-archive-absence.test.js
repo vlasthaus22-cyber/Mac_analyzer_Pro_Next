@@ -52,6 +52,32 @@ test("period archive exports a fixed set of Finals and mounting selected files p
   assert.deepEqual(original.history.map(({ snapshotId }) => snapshotId), ["sept"]);
 });
 
+test("full backup carries month markers to a new profile and later exports omit those months", async () => {
+  const source = new Database(`mac-analyzer-pro-next-test-${crypto.randomUUID()}`);
+  const destination = new Database(`mac-analyzer-pro-next-test-${crypto.randomUUID()}`);
+  const record = { ...details, id: "room-device", customFields: { note: "Полное примечание", serialLabel: "2026-11" } };
+  for (const [id, month] of [["first", "09"], ["second", "10"], ["third", "11"]]) {
+    await source.saveFinal({ id, createdAt: `2026-${month}-15T12:00:00Z`, devices: [record] });
+  }
+  await source.markExternalSnapshotArchive("September.madb.json", ["first"]);
+  await source.markExternalSnapshotArchive("October.madb.json", ["second"]);
+  const backup = await new globalThis.Response(source.exportArchiveStream()).blob();
+  const header = await inspectPortableArchiveHeader(backup, { stopAfterHeader: true });
+  const imported = () => destination.importArchiveEvents(header, readPortableArchiveEvents(backup));
+  assert.equal((await imported()).activeSnapshotId, "third");
+  assert.equal((await imported()).snapshotCount, 3);
+  const snapshots = await destination.listSnapshots({ finalOnly: true, catalogOnly: true });
+  const catalog = await destination.analyticsSnapshotCatalog(snapshots);
+  assert.deepEqual([...catalog.archivedIds].sort(), ["first", "second"]);
+  assert.deepEqual(catalog.snapshots.map(({ id }) => id), ["third"]);
+  assert.equal((await destination.listLocalArchivesPage()).rows.length, 2);
+  assert.deepEqual((await destination.loadSnapshotPage("first")).devices[0].customFields, record.customFields);
+  const nextIds = selectArchiveSnapshotIds(snapshots, catalog.archivedIds);
+  const thirdArchive = await new globalThis.Response(destination.exportSnapshotArchiveStream(nextIds)).json();
+  assert.deepEqual(thirdArchive.snapshots.map(({ id }) => id), ["third"]);
+  assert.equal(thirdArchive.externalArchiveMarkers, undefined);
+});
+
 test("absence requires five Main misses, ignores SmartRoom-only presence, and retains the latest known record", async () => {
   const snapshots = Array.from({ length: 8 }, (_, index) => ({ id: String(index), createdAt: `2026-11-0${index + 1}`, mainUniqueMacs: index < 3 ? 2 : 1 }));
   const visit = async (id, consume) => {

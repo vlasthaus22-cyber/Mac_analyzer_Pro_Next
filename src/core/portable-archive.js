@@ -14,6 +14,8 @@ export const PORTABLE_ARCHIVE_RECORD_COLLECTIONS = Object.freeze([
   "legacySmartroomRoomMappings",
 ]);
 
+export const EXTERNAL_ARCHIVE_MARKER_COLLECTION = "externalArchiveMarkers";
+
 export function selectArchiveSnapshotIds(snapshots, archivedIds, { from = "", to = "" } = {}) {
   if (from && to && from > to) throw new Error("Начальная дата позже конечной");
   const start = from ? Date.parse(`${from}T00:00:00`) : -Infinity;

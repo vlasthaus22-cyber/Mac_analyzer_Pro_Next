@@ -3389,7 +3389,7 @@ test("portable archive import validates its header and streams events into remov
   const database = readFileSync("src/data/database.js", "utf8");
   const importer = readFileSync("src/data/importer.js", "utf8");
   const sqliteImporter = readFileSync("src/data/sqlite-database-importer.js", "utf8");
-  assert.match(app, /inspectPortableArchiveHeader\(file\)/);
+  assert.match(app, /inspectPortableArchiveHeader\(file, \{ stopAfterHeader: true \}\)/);
   assert.match(app, /targetDatabase\.importArchiveEvents\(header,\s*readPortableArchiveEvents\(file/);
   assert.match(app, /header\.sourceFormat === "mac-analyzer-full-json"[\s\S]*?new Database\(profileName\)/);
   assert.match(app, /importPortableArchiveFile\(file, \{ targetDatabase: profileDatabase, header \}\)/);
@@ -3604,7 +3604,7 @@ test("large analysis and comparison JSON exports use the bounded writer and Save
   assert.match(databaseExport, /\.madb\.json/);
   assert.match(databaseExport, /streamToDiskOnly: true/);
   assert.match(databaseExport, /База JSON записана потоково на диск/);
-  assert.match(app, /async function importDatabase\(file\)[\s\S]*?inspectPortableArchiveHeader\(file\)[\s\S]*?importPortableArchiveFile\(file, \{ header \}\)/);
+  assert.match(app, /async function importDatabase\(file\)[\s\S]*?inspectPortableArchiveHeader\(file, \{ stopAfterHeader: true \}\)[\s\S]*?importPortableArchiveFile\(file, \{ header \}\)/);
   assert.match(app, /importDatabaseInput"\)\.addEventListener\("change", \(event\) => \{[\s\S]*?finally\(\(\) => \{ input\.value = ""; \}\)/);
   const html = readFileSync("index.html", "utf8");
   assert.match(html, /Скачать базу в JSON \(\.madb\.json\)/);

@@ -2116,6 +2116,80 @@ if (process.argv.includes("--engineering-mode-only")) {
   process.exit(0);
 }
 
+if (process.argv.includes("--large-archive-roundtrip-only")) {
+  await openArchiveDataView();
+  const fixture = await evaluate(`(()=>{
+    const snapshotCount=12, rowCount=12000;
+    const date=(n)=>new Date(Date.UTC(2026,0,n+1,12)).toISOString();
+    const makeDevice=(i)=>({
+      id:'archive-device-'+i, mac:'02:10:22:35:'+Math.floor(i/256).toString(16).padStart(2,'0')+':'+(i%256).toString(16).padStart(2,'0'),
+      manufacturer:'Test manufacturer', model:'Full archive model', source:'Main', sources:['Main','SmartRoom'],
+      room:'Тестовая переговорная '+i, address:'Москва, Тестовый проезд, 21, этаж 5',
+      serial:'TEST-SERIAL-'+i, ip:'10.0.'+Math.floor(i/250)+'.'+(i%250+1), switchIp:'10.5.0.254',
+      switchPort:'GigabitEthernet 1/0/24', customFields:{note:'Символы, полный текст, строка '+i},
+      fieldSources:{ model:'SmartRoom', address:'SmartRoom', ip:'Main' },
+    });
+    const devices=Array.from({length:rowCount},(_,i)=>makeDevice(i));
+    const rows=JSON.stringify(devices);
+    const parts=['{"format":"MAC_ANALYZER_NEXT_ARCHIVE","version":1,"snapshots":['];
+    for(let i=0;i<snapshotCount;i++){
+      const metadata=JSON.stringify({id:'archive-final-'+i,name:'Полный снимок '+i,createdAt:date(i),snapshotType:'final',deviceCount:rowCount,chunkCount:24,mainUniqueMacs:rowCount});
+      parts.push((i?',':'')+metadata.slice(0,-1)+',"devices":',rows,'}');
+    }
+    parts.push('],"inventory":',rows,',"history":',JSON.stringify(devices.map(({id,mac},i)=>({id:i+1,snapshotId:'archive-final-11',type:'added',deviceId:id,mac,macKey:mac,timestamp:date(11)}))));
+    parts.push(',"externalArchiveMarkers":',JSON.stringify([
+      {id:'portable-month-a',name:'Первый архив.madb.json',createdAt:date(3),hiddenSnapshotIds:['archive-final-0','archive-final-1']},
+      {id:'portable-month-b',name:'Второй архив.madb.json',createdAt:date(8),hiddenSnapshotIds:['archive-final-2','archive-final-3']},
+    ]),',"originalFiles":[{"snapshotId":"archive-final-11","role":"main","name":"original.txt","size":20,"chunks":["'+btoa('Exact original bytes')+'"]}]}');
+    const transfer=new DataTransfer();
+    const file=new File(parts,'full-archive-roundtrip.madb.json',{type:'application/json'});
+    transfer.items.add(file);
+    const input=document.querySelector('#importDatabaseInput');
+    input.files=transfer.files;
+    window.__largeRestoreStarted=performance.now();
+    input.dispatchEvent(new Event('change',{bubbles:true}));
+    return{bytes:file.size,expectedFinalRows:snapshotCount*rowCount,expectedUnique:rowCount};
+  })()`);
+  let state = null;
+  for (let attempt = 0; attempt < 1800; attempt += 1) {
+    await wait(200);
+    state = await evaluate(`({status:document.querySelector('#databaseStatus').textContent,loaded:document.querySelector('#progressDetail').textContent.includes('База импортирована'),error:!document.querySelector('#errorBanner').hidden,message:document.querySelector('#errorBanner span')?.textContent||'',elapsedMs:Math.round(performance.now()-window.__largeRestoreStarted)})`);
+    if (state.error) throw new Error(`Large archive failed: ${JSON.stringify(state)}`);
+    if (state.loaded) break;
+  }
+  if (!state?.loaded || !state.status.includes('12 снимок объединения')) throw new Error(`Large archive did not finish: ${JSON.stringify(state)}`);
+  const visible = await evaluate(`(()=>{document.querySelector('[data-view="analytics"]').click();return [...document.querySelector('#currentSnapshotSelect').options].filter(option=>option.value).map(option=>option.value)})()`);
+  const stored = await evaluate(`new Promise((resolve,reject)=>{
+    const open=indexedDB.open(new URL(location.href).searchParams.get('db'));
+    open.onerror=()=>reject(open.error);
+    open.onsuccess=()=>{
+      const db=open.result;
+      const tx=db.transaction(['snapshots','snapshotChunks','history','inventory','originalFiles','archives','settings'],'readonly');
+      const counts=Object.fromEntries(['snapshots','snapshotChunks','history','inventory','archives'].map(name=>[name,tx.objectStore(name).count()]));
+      const last=tx.objectStore('snapshotChunks').get(['archive-final-11',23]);
+      const original=tx.objectStore('originalFiles').get(['archive-final-11','main']);
+      const active=tx.objectStore('settings').get('activeSnapshotId');
+      tx.oncomplete=async()=>{
+        try {
+          resolve({...Object.fromEntries(Object.entries(counts).map(([key,value])=>[key,value.result])),
+            lastRow:last.result?.devices?.at(-1),original:await original.result?.blob?.text(),active:active.result?.value});
+        } catch (error) { reject(error); }
+        finally { db.close(); }
+      };
+      tx.onerror=()=>{db.close();reject(tx.error)};
+    };
+  })`);
+  if (stored.snapshots !== 12 || stored.snapshotChunks !== 288 || stored.inventory !== fixture.expectedUnique || stored.history !== fixture.expectedUnique
+    || stored.archives !== 2 || visible.length !== 8 || visible.includes("archive-final-0") || stored.active !== "archive-final-11"
+    || stored.lastRow?.customFields?.note !== "Символы, полный текст, строка 11999" || stored.original !== "Exact original bytes") {
+    throw new Error(`Large archive lost snapshot rows, archive markers, settings, or original bytes: ${JSON.stringify({ stored, visible })}`);
+  }
+  console.log(JSON.stringify({ largeArchiveRoundtrip: true, fixture, elapsedMs: state.elapsedMs, stored, visible, ok: true }));
+  await command("Browser.close");
+  socket.close();
+  process.exit(0);
+}
+
 if (process.argv.includes("--archive-attachment-only")) {
   await evaluate(`document.querySelector('[data-view="batch"]').click()`);
   await evaluate(`(()=>{const form=document.querySelector('#legacyTaskCreateForm');form.elements.name.value='Archive attachment smoke';form.elements.intervalMinutes.value='1440';form.requestSubmit();return true})()`);

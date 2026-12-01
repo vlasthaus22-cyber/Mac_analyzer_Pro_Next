@@ -15,7 +15,7 @@ import { createPositionedIdentityIndex, identityTokens, visitDeviceAlternateMacs
 import { compactFinalDevice, compactPreviousFinalDevice, FINAL_ANALYTICS_INDEX_SCHEMA_VERSION, finalAnalyticsIndexSignature } from "../core/compact-final-analytics.js";
 import { defaultInventoryColumnConfig } from "../core/inventory-columns.js";
 import { DEFAULT_HISTORY_ENRICHMENT_SETTINGS, normalizeHistoryEnrichmentSettings, normalizeLegacyWorkspaceFiles } from "../core/history-enrichment-settings.js";
-import { PORTABLE_ARCHIVE_RECORD_COLLECTIONS } from "../core/portable-archive.js";
+import { EXTERNAL_ARCHIVE_MARKER_COLLECTION, PORTABLE_ARCHIVE_RECORD_COLLECTIONS } from "../core/portable-archive.js";
 import { observeMainMacs } from "../core/main-mac-absence.js";
 import { createWorkspaceSourceHandleRecord, WORKSPACE_SOURCE_ROLES, workspaceSourceHandleKey } from "../core/workspace-source-handles.js";
 import { BATCH_DIRECTORY_ROLES, batchDirectoryHandleKey, createBatchDirectoryHandleRecord } from "../core/batch-directory-handles.js";
@@ -108,6 +108,7 @@ const ARCHIVE_RESTORE_INVENTORY_BATCH_SIZE = 5_000;
 const ARCHIVE_RESTORE_OUI_BATCH_SIZE = 1_000;
 const ARCHIVE_RESTORE_HISTORY_BATCH_SIZE = 2_000;
 const ARCHIVE_RESTORE_SNAPSHOT_CHUNK_BATCH_SIZE = 16;
+const ARCHIVE_STAGE_CHUNK_BATCH_SIZE = 8;
 const LEGACY_PREFIX_RESTORE_SEEN_KEY_LIMIT = 32_768;
 const LEGACY_OBSERVATION_SUMMARY_CACHE_MAX_ENTRIES = 8_192;
 const LEGACY_OBSERVATION_SUMMARY_CACHE_MAX_CHARS = 1_000_000;
@@ -8432,47 +8433,47 @@ export class Database {
       }
       if (compactPageCount) return;
     }
-    let lowerBound;
+    let lowerBound = collection ? [archiveId, collection, ""] : [archiveId, "", ""];
+    const upperBound = collection ? [archiveId, collection, "\uffff"] : [archiveId, "\uffff", "\uffff"];
+    let exclusive = false;
     while (true) {
       const db = await this.open();
       const tx = db.transaction("archiveRecords", "readonly");
       const done = transactionDone(tx);
-      const index = tx.objectStore("archiveRecords").index("by_archive_collection");
-      const range = collection
-        ? lowerBound === undefined
-          ? IDBKeyRange.bound([archiveId, collection, ""], [archiveId, collection, "\uffff"])
-          : IDBKeyRange.bound([archiveId, collection, lowerBound], [archiveId, collection, "\uffff"], true, false)
-        : lowerBound === undefined
-          ? IDBKeyRange.bound([archiveId, "", ""], [archiveId, "\uffff", "\uffff"])
-          : IDBKeyRange.lowerBound(lowerBound, true);
-      let lastKey;
-      let exhausted = false;
+      const range = IDBKeyRange.bound(lowerBound, upperBound, exclusive);
       let records;
       try {
-        records = await new Promise((resolve, reject) => {
-          const page = [];
-          const request = index.openCursor(range);
-          request.onerror = () => reject(request.error || new Error("Не удалось прочитать локальный архив"));
-          request.onsuccess = () => {
-            const cursor = request.result;
-            if (!cursor) { exhausted = true; resolve(page); return; }
-            page.push(cursor.value);
-            lastKey = collection ? cursor.value.recordKey : cursor.key;
-            if (page.length >= pageSize) { resolve(page); return; }
-            cursor.continue();
-          };
-        });
+        const store = tx.objectStore("archiveRecords");
+        if (typeof store.getAllRecords === "function" && collection !== "legacyObservationPages") {
+          const page = await requestResult(store.getAllRecords({ query: range, count: pageSize }));
+          records = page.map(({ value }) => value);
+        } else {
+          records = await new Promise((resolve, reject) => {
+            const page = [];
+            const request = store.index("by_archive_collection").openCursor(range);
+            request.onerror = () => reject(request.error || new Error("Не удалось прочитать локальный архив"));
+            request.onsuccess = () => {
+              const cursor = request.result;
+              if (!cursor) { resolve(page); return; }
+              page.push(cursor.value);
+              if (page.length >= pageSize) { resolve(page); return; }
+              cursor.continue();
+            };
+          });
+        }
         await done;
       } catch (error) {
         await done.catch(() => {});
         throw error;
       }
       if (!records.length) return;
+      const last = records.at(-1);
+      lowerBound = [last.archiveId, last.collection, last.recordKey];
+      exclusive = true;
       yield valuesOnly && collection === "legacyObservations"
         ? records.map((record) => decodeLocalArchiveRecord(record).value)
         : records.map(decodeLocalArchiveRecord);
-      if (exhausted) return;
-      lowerBound = lastKey;
+      if (records.length < pageSize) return;
     }
   }
 
@@ -8703,6 +8704,19 @@ export class Database {
       }
       onProgress({ stage: "verify", recordCount });
       if (fingerprint.digest() !== await this.#fingerprint()) throw new Error("База изменилась во время создания архива. Повторите сохранение.");
+      for await (const page of this.#recordPages("archives")) {
+        const markers = page.filter((entry) => entry.externalFile && entry.status === "ready");
+        if (!markers.length) continue;
+        const markerTx = db.transaction("archiveRecords", "readwrite");
+        const done = transactionDone(markerTx);
+        const store = markerTx.objectStore("archiveRecords");
+        for (const { id, name, createdAt, hiddenSnapshotIds } of markers) {
+          store.put({ archiveId, collection: EXTERNAL_ARCHIVE_MARKER_COLLECTION, recordKey: JSON.stringify(id), value: { id, name, createdAt, hiddenSnapshotIds } });
+        }
+        await done;
+        recordCount += markers.length;
+        counts[EXTERNAL_ARCHIVE_MARKER_COLLECTION] = (counts[EXTERNAL_ARCHIVE_MARKER_COLLECTION] || 0) + markers.length;
+      }
       const ready = { ...record, status: "ready", recordCount, snapshotCount: layouts.size, counts, hiddenSnapshotIds };
       tx = (await this.open()).transaction("archives", "readwrite", { durability: "strict" });
       tx.objectStore("archives").put(ready);
@@ -8823,7 +8837,6 @@ export class Database {
       if (snapshotTimeCache.size > 128) snapshotTimeCache.delete(snapshotTimeCache.keys().next().value);
       return createdAt;
     };
-    const oldActiveId = await this.getSetting("activeSnapshotId", "");
     const inventoryDb = await this.open();
     const inventoryCountTx = inventoryDb.transaction("inventory", "readonly");
     const inventoryCountDone = transactionDone(inventoryCountTx);
@@ -8842,51 +8855,34 @@ export class Database {
       for (const entry of page) {
         const snapshot = entry.value;
         if (!snapshot?.id) continue;
-        const existingDb = await this.open();
-        const existingTx = existingDb.transaction("snapshots", "readonly");
-        const existingDone = transactionDone(existingTx);
-        const existingSnapshot = await requestResult(existingTx.objectStore("snapshots").get(snapshot.id));
-        await existingDone;
-        if (existingSnapshot) continue;
-        const expected = Number(snapshot.chunkCount ?? Math.ceil(Number(snapshot.deviceCount || 0) / CHUNK_SIZE));
-        const sourceSnapshotId = snapshot.stageKey ?? snapshot.id;
-        let count = 0;
-        for (let offset = 0; offset < expected; offset += ARCHIVE_RESTORE_SNAPSHOT_CHUNK_BATCH_SIZE) {
-          const batchLength = Math.min(ARCHIVE_RESTORE_SNAPSHOT_CHUNK_BATCH_SIZE, expected - offset);
-          const chunks = await this.#localArchiveRecords(
-            archiveId,
-            "snapshotChunks",
-            Array.from({ length: batchLength }, (_, position) => [sourceSnapshotId, offset + position]),
-          );
-          for (let position = 0; position < chunks.length; position += 1) {
-            const chunk = chunks[position];
-            if (!chunk?.devices || !Array.isArray(chunk.devices)) throw new Error(`Локальный архив повреждён: отсутствует чанк ${snapshot.id}/${offset + position}`);
-            count += chunk.devices.length;
+        const tx = inventoryDb.transaction(["snapshots", "snapshotChunks", "archiveRecords"], "readwrite", { durability: "strict" });
+        const done = transactionDone(tx);
+        void done.catch(() => {});
+        try {
+          const snapshots = tx.objectStore("snapshots");
+          if (await requestResult(snapshots.getKey(snapshot.id)) === undefined) {
+            const { chunkCount, deviceCount } = snapshotChunkLayout(snapshot);
+            const { stageKey, devices: _devices, ...metadata } = snapshot;
+            const sourceSnapshotId = stageKey ?? snapshot.id;
+            const staged = tx.objectStore("archiveRecords");
+            const chunks = tx.objectStore("snapshotChunks");
+            for (let offset = 0; offset < chunkCount; offset += ARCHIVE_RESTORE_SNAPSHOT_CHUNK_BATCH_SIZE) {
+              const indices = Array.from({ length: Math.min(ARCHIVE_RESTORE_SNAPSHOT_CHUNK_BATCH_SIZE, chunkCount - offset) }, (_, index) => offset + index);
+              await Promise.all(indices.map(async (index) => {
+                const record = await requestResult(staged.get([archiveId, "snapshotChunks", JSON.stringify([sourceSnapshotId, index])]));
+                const chunk = decodeLocalArchiveRecord(record)?.value;
+                checkedSnapshotChunk(chunk, index, deviceCount);
+                await requestResult(chunks.put({ ...chunk, snapshotId: snapshot.id, index }));
+              }));
+            }
+            snapshots.add(metadata);
           }
+          await done;
+        } catch (error) {
+          try { tx.abort(); } catch {}
+          await done.catch(() => {});
+          throw error;
         }
-        if (count !== Number(snapshot.deviceCount || 0)) throw new Error(`Локальный архив повреждён: число устройств не совпадает для ${snapshot.id}`);
-        for (let offset = 0; offset < expected; offset += ARCHIVE_RESTORE_SNAPSHOT_CHUNK_BATCH_SIZE) {
-          const batchLength = Math.min(ARCHIVE_RESTORE_SNAPSHOT_CHUNK_BATCH_SIZE, expected - offset);
-          const chunks = await this.#localArchiveRecords(
-            archiveId,
-            "snapshotChunks",
-            Array.from({ length: batchLength }, (_, position) => [sourceSnapshotId, offset + position]),
-          );
-          const db = await this.open();
-          const tx = db.transaction("snapshotChunks", "readwrite");
-          const store = tx.objectStore("snapshotChunks");
-          for (let position = 0; position < chunks.length; position += 1) {
-            store.put({ ...chunks[position], snapshotId: snapshot.id, index: offset + position });
-          }
-          await transactionDone(tx);
-        }
-        const metadata = { ...snapshot };
-        delete metadata.devices;
-        delete metadata.stageKey;
-        const db = await this.open();
-        const tx = db.transaction("snapshots", "readwrite");
-        tx.objectStore("snapshots").put(metadata);
-        await transactionDone(tx);
       }
       reportRestoreProgress("snapshots", page.length);
     }
@@ -9332,39 +9328,59 @@ export class Database {
       reportRestoreProgress("singleAnalyses", page.length);
     }
 
+    for await (const page of this.#localArchivePages(archiveId, EXTERNAL_ARCHIVE_MARKER_COLLECTION)) {
+      const tx = inventoryDb.transaction("archives", "readwrite");
+      const done = transactionDone(tx);
+      const store = tx.objectStore("archives");
+      for (const { value: { id, name, createdAt, hiddenSnapshotIds } } of page) {
+        const request = store.add({
+          id, name, createdAt, hiddenSnapshotIds, status: "ready", externalFile: true,
+          snapshotCount: hiddenSnapshotIds.length, recordCount: 0,
+        });
+        request.onerror = (event) => {
+          if (request.error?.name !== "ConstraintError") return;
+          event.preventDefault();
+          event.stopPropagation();
+        };
+      }
+      await done;
+      reportRestoreProgress(EXTERNAL_ARCHIVE_MARKER_COLLECTION, page.length);
+    }
+
     const snapshotDb = await this.open();
-    const snapshotTx = snapshotDb.transaction("snapshots", "readonly");
+    const snapshotTx = snapshotDb.transaction(["snapshots", "settings", "analyticsCache"], "readwrite", { durability: "strict" });
     const snapshotDone = transactionDone(snapshotTx);
+    void snapshotDone.catch(() => {});
     const snapshotStore = snapshotTx.objectStore("snapshots");
+    const settings = snapshotTx.objectStore("settings");
+    const oldActiveId = (await requestResult(settings.get("activeSnapshotId")))?.value;
     const snapshotCountPromise = requestResult(snapshotStore.count());
     let active = null;
     let newest = null;
-    const newestRequest = snapshotStore.openCursor();
-    newestRequest.onsuccess = () => {
-      const cursor = newestRequest.result;
-      if (!cursor) return;
-      const metadata = cursor.value;
-      if (isFinalSnapshot(metadata)) {
-        if (metadata.id === oldActiveId) active = metadata;
-        if (!newest
-          || String(metadata.createdAt || "").localeCompare(String(newest.createdAt || "")) > 0
-          || (String(metadata.createdAt || "") === String(newest.createdAt || "")
-            && String(metadata.id || "").localeCompare(String(newest.id || "")) > 0)) newest = metadata;
-      }
-      cursor.continue();
-    };
-    newestRequest.onerror = () => { try { snapshotTx.abort(); } catch {} };
-    await snapshotDone;
+    await new Promise((resolve, reject) => {
+      const newestRequest = snapshotStore.openCursor();
+      newestRequest.onerror = () => reject(newestRequest.error);
+      newestRequest.onsuccess = () => {
+        const cursor = newestRequest.result;
+        if (!cursor) { resolve(); return; }
+        const metadata = cursor.value;
+        if (isFinalSnapshot(metadata)) {
+          if (metadata.id === oldActiveId) active = metadata;
+          if (!newest
+            || String(metadata.createdAt || "").localeCompare(String(newest.createdAt || "")) > 0
+            || (String(metadata.createdAt || "") === String(newest.createdAt || "")
+              && String(metadata.id || "").localeCompare(String(newest.id || "")) > 0)) newest = metadata;
+        }
+        cursor.continue();
+      };
+    });
     const snapshotCount = Number(await snapshotCountPromise || 0);
     const selected = active && (Date.parse(active.createdAt || "") || 0) >= (Date.parse(newest?.createdAt || "") || 0)
       ? active : newest;
-    const db = await this.open();
-    const stores = ["settings", "analyticsCache"];
-    const tx = db.transaction(stores, "readwrite");
     const selectedActiveId = preserveActiveSnapshot && active && isFinalSnapshot(active) ? active.id : selected?.id || "";
-    tx.objectStore("settings").put({ key: "activeSnapshotId", value: selectedActiveId });
-    tx.objectStore("analyticsCache").clear();
-    await transactionDone(tx);
+    settings.put({ key: "activeSnapshotId", value: selectedActiveId });
+    snapshotTx.objectStore("analyticsCache").clear();
+    await snapshotDone;
     return { snapshotCount, activeSnapshotId: selectedActiveId };
   }
 
@@ -9373,12 +9389,14 @@ export class Database {
     let firstSnapshot = true;
     let selectedCount = 0;
     const relatedDevices = new Set();
+    const exportedFinalIds = new Set();
     const snapshots = archiveId ? this.#localArchivePages(archiveId, "snapshots") : this.#recordPages("snapshots");
     for await (const page of snapshots) {
       for (const entry of page) {
         const metadata = archiveId ? entry.value : entry;
         if (snapshotIds && (!snapshotIds.has(metadata.id) || !isFinalSnapshot(metadata))) continue;
         selectedCount += 1;
+        if (!snapshotIds && isFinalSnapshot(metadata)) exportedFinalIds.add(metadata.id);
         if (!firstSnapshot) yield ",";
         firstSnapshot = false;
         const prefix = JSON.stringify(metadata);
@@ -9406,14 +9424,23 @@ export class Database {
     }
     if (snapshotIds && selectedCount !== snapshotIds.size) throw new Error("Состав снимков изменился во время архивирования");
     yield "]";
-    const collections = snapshotIds ? ["history", "inventory", "switchAddressEvidence", "dataQualityReports"] : PORTABLE_ARCHIVE_RECORD_COLLECTIONS;
+    const collections = snapshotIds ? ["history", "inventory", "switchAddressEvidence", "dataQualityReports"]
+      : [...PORTABLE_ARCHIVE_RECORD_COLLECTIONS, EXTERNAL_ARCHIVE_MARKER_COLLECTION];
     for (const property of collections) {
       yield `,"${property}":[`;
       let first = true;
-      const pages = archiveId ? this.#localArchivePages(archiveId, property) : this.#recordPages(property);
+      const markers = property === EXTERNAL_ARCHIVE_MARKER_COLLECTION;
+      const pages = archiveId ? this.#localArchivePages(archiveId, property) : this.#recordPages(markers ? "archives" : property);
       for await (const page of pages) {
         for (const entry of page) {
-          const record = archiveId ? entry.value : entry;
+          let record = archiveId ? entry.value : entry;
+          if (markers) {
+            if (!archiveId && (!record.externalFile || record.status !== "ready")) continue;
+            const hiddenSnapshotIds = (record.hiddenSnapshotIds || []).filter((id) => exportedFinalIds.has(id));
+            if (!hiddenSnapshotIds.length) continue;
+            const { id, name, createdAt } = record;
+            record = { id, name, createdAt, hiddenSnapshotIds };
+          }
           if (snapshotIds) {
             if (property === "inventory" ? !relatedDevices.has(String(record.id)) : !snapshotIds.has(record.snapshotId)) continue;
             if (property === "history" && record.deviceId != null) relatedDevices.add(String(record.deviceId));
@@ -9997,7 +10024,8 @@ export class Database {
     const counts = {};
     let pendingRecordCollection = "";
     let pendingRecordEntries = [];
-    let pendingPreviewChunks = [];
+    let pendingSnapshotChunks = [];
+    let pendingOriginalChunks = [];
     const savePage = async (collection, entries) => {
       if (!entries.length) return;
       const db = await this.open();
@@ -10158,26 +10186,30 @@ export class Database {
         if (pendingRecordEntries.length >= recordBatchSize) await flushRecordEntries();
       }
     };
-    const flushPreviewChunks = async () => {
-      if (!pendingPreviewChunks.length) return;
-      const entries = pendingPreviewChunks;
-      pendingPreviewChunks = [];
+    const flushSnapshotChunks = async () => {
+      if (!pendingSnapshotChunks.length) return;
+      const entries = pendingSnapshotChunks;
+      pendingSnapshotChunks = [];
       await savePage("snapshotChunks", entries);
+    };
+    const flushOriginalChunks = async () => {
+      if (!pendingOriginalChunks.length) return;
+      const entries = pendingOriginalChunks;
+      pendingOriginalChunks = [];
+      await savePage("originalFileChunks", entries);
     };
     try {
       for await (const event of events) {
         throwIfAborted();
         if (event?.type !== "records") await flushRecordEntries();
-        if (event?.type !== "snapshotChunk") await flushPreviewChunks();
+        if (event?.type !== "snapshotChunk") await flushSnapshotChunks();
         if (event?.type === "snapshotChunk") {
           if (!Array.isArray(event.devices) || !Number.isInteger(event.ordinal) || !Number.isInteger(event.index)) throw new Error("Некорректный чанк устройств архива");
           deviceCount += event.devices.length;
           if (deviceCount > MAX_ARCHIVE_RECORDS) throw new Error("Архив превышает допустимое число записей устройств");
           const entry = { key: [event.ordinal, event.index], value: { stageKey: event.ordinal, index: event.index, devices: event.devices } };
-          if (analyticsPreviewName) {
-            pendingPreviewChunks.push(entry);
-            if (pendingPreviewChunks.length >= 8) await flushPreviewChunks();
-          } else await savePage("snapshotChunks", [entry]);
+          pendingSnapshotChunks.push(entry);
+          if (pendingSnapshotChunks.length >= ARCHIVE_STAGE_CHUNK_BATCH_SIZE) await flushSnapshotChunks();
           continue;
         }
         if (event?.type === "snapshot") {
@@ -10216,27 +10248,32 @@ export class Database {
           if (sourceFileBuild.size > sourceFileBuild.expectedSize) throw new Error("Исходный файл превышает объявленный размер");
           const index = sourceFileBuild.chunkCount;
           const blob = new globalThis.Blob([bytes], { type: "application/octet-stream" });
-          await savePage("originalFileChunks", [{
+          pendingOriginalChunks.push({
             key: [sourceFileBuild.snapshotId, sourceFileBuild.role, index],
             value: { snapshotId: sourceFileBuild.snapshotId, role: sourceFileBuild.role, index, size: bytes.length, blob },
-          }], true);
+          });
+          if (pendingOriginalChunks.length >= ARCHIVE_STAGE_CHUNK_BATCH_SIZE) await flushOriginalChunks();
           sourceFileBuild.chunkCount += 1;
           continue;
         }
         if (event?.type === "originalFileEnd") {
           if (!sourceFileBuild || sourceFileBuild.size !== sourceFileBuild.expectedSize) throw new Error("Размер импортированного оригинала не совпадает");
+          await flushOriginalChunks();
           recordCount += 1;
           if (recordCount > MAX_ARCHIVE_RECORDS) throw new Error("Архив превышает допустимое число записей");
           const { expectedSize: _expectedSize, chunkCount, size, ...metadata } = sourceFileBuild;
           const parts = [];
-          for (let index = 0; index < chunkCount; index += 1) {
-            const chunk = await this.#localArchiveRecord(archiveId, "originalFileChunks", [metadata.snapshotId, metadata.role, index]);
-            if (chunk?.snapshotId !== metadata.snapshotId || chunk.role !== metadata.role || chunk.index !== index
-              || !(chunk.blob instanceof globalThis.Blob) || chunk.blob.size !== chunk.size
-              || chunk.size < 1 || chunk.size > SOURCE_FILE_ARCHIVE_CHUNK_BYTES) {
-              throw new Error("В архиве отсутствует или повреждён блок оригинала исходного файла");
+          for (let offset = 0; offset < chunkCount; offset += ARCHIVE_STAGE_CHUNK_BATCH_SIZE) {
+            const keys = Array.from({ length: Math.min(ARCHIVE_STAGE_CHUNK_BATCH_SIZE, chunkCount - offset) }, (_, index) => [metadata.snapshotId, metadata.role, offset + index]);
+            const chunks = await this.#localArchiveRecords(archiveId, "originalFileChunks", keys);
+            for (const [index, chunk] of chunks.entries()) {
+              if (chunk?.snapshotId !== metadata.snapshotId || chunk.role !== metadata.role || chunk.index !== offset + index
+                || !(chunk.blob instanceof globalThis.Blob) || chunk.blob.size !== chunk.size
+                || chunk.size < 1 || chunk.size > SOURCE_FILE_ARCHIVE_CHUNK_BYTES) {
+                throw new Error("В архиве отсутствует или повреждён блок оригинала исходного файла");
+              }
+              parts.push(chunk.blob);
             }
-            parts.push(chunk.blob);
           }
           const blob = new globalThis.Blob(parts, { type: metadata.type || "application/octet-stream" });
           if (blob.size !== size) throw new Error("Не удалось собрать исходный файл из блоков архива");
@@ -10358,7 +10395,7 @@ export class Database {
           counts[collection] = (counts[collection] || 0) + event.records.length;
           continue;
         }
-        if (!["inventory", "history", "settings", "knownModels", "oui", "switchAddressEvidence", "mac5Models", "smartroomRoomMappings", "singleAnalyses", "singleAnalysisChunks", "legacyObservations", "dataQualityReports", "legacySmartroomRoomMappings"].includes(collection)) throw new Error(`Неизвестный раздел архива: ${collection}`);
+        if (collection !== EXTERNAL_ARCHIVE_MARKER_COLLECTION && !PORTABLE_ARCHIVE_RECORD_COLLECTIONS.includes(collection)) throw new Error(`Неизвестный раздел архива: ${collection}`);
         const entries = [];
         for (const item of event.records) {
           recordCount += 1;
@@ -10377,6 +10414,15 @@ export class Database {
           } else if (collection === "settings") {
             if (!item || typeof item.key !== "string" || !item.key) throw new Error("Некорректная настройка в архиве");
             key = item.key;
+          } else if (collection === EXTERNAL_ARCHIVE_MARKER_COLLECTION) {
+            if (typeof item?.id !== "string" || !item.id || item.id.length > 128
+              || typeof item.name !== "string" || item.name.length > 120 || !normalizeDate(item.createdAt)
+              || !Array.isArray(item.hiddenSnapshotIds) || !item.hiddenSnapshotIds.length
+              || item.hiddenSnapshotIds.length > MAX_ARCHIVE_RECORDS
+              || item.hiddenSnapshotIds.some((id) => typeof id !== "string" || !id)) {
+              throw new Error("Некорректная отметка месячного архива");
+            }
+            key = item.id;
           } else if (collection === "knownModels") {
             if (!item || typeof item.mac !== "string" || normalizeMac(item.mac) !== item.mac
               || typeof item.model !== "string" || !text(item.model)) throw new Error("Некорректная запись известной модели в архиве");
@@ -10451,7 +10497,7 @@ export class Database {
         onProgress({ stage: "staging", collection, recordsProcessed: counts[collection], totalRecords: 0 });
       }
       await flushRecordEntries();
-      await flushPreviewChunks();
+      await flushSnapshotChunks();
       if (allowDuplicateInventoryIds) counts.inventory = uniqueInventoryRecordCount;
       if (counts.oui) counts.oui = uniqueOuiRecordCount;
       if (sourceFileBuild) throw new Error("Архив завершился до конца оригинала исходного файла");
@@ -10489,6 +10535,15 @@ export class Database {
           totalRecords: Math.max(0, Number(counts[collection]) || 0),
         });
       };
+      for await (const page of this.#localArchivePages(archiveId, EXTERNAL_ARCHIVE_MARKER_COLLECTION)) {
+        for (const { value: marker } of page) {
+          for (const snapshotId of marker.hiddenSnapshotIds) {
+            throwIfAborted();
+            if (!await hasArchivedSnapshot(snapshotId)) throw new Error("Отметка месячного архива ссылается на отсутствующий снимок");
+          }
+        }
+        reportValidationProgress(EXTERNAL_ARCHIVE_MARKER_COLLECTION, page.length);
+      }
       for await (const page of this.#localArchivePages(archiveId, "smartroomRoomMappings")) {
         throwIfAborted();
         for (const { value: mapping } of page) {

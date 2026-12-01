@@ -1581,6 +1581,26 @@ test("streaming JSON parser rejects excessive nesting in parsed rows and skipped
   )), /глубина вложенности \(128\)/);
 });
 
+test("quick archive header reads one slice and the streaming parser validates the rest", async () => {
+  const prefix = '{"format":"MAC_ANALYZER_NEXT_ARCHIVE","version":1,"metadata":';
+  const metadata = JSON.stringify("я".repeat(33_000) + '\\"😀');
+  const file = new globalThis.Blob([prefix, metadata, ',"inventory":[{"id":"one","customFields":{"room":"Комната 12\\tα","values":[5,false,null]}},{"id":"two","manufacturer":"Test"}]}']);
+  let slices = 0;
+  const bounded = { size: file.size, slice(...args) { slices += 1; return file.slice(...args); } };
+  await inspectPortableArchiveHeader(bounded, { stopAfterHeader: true });
+  assert.equal(slices, 1);
+  const received = [];
+  for await (const event of readPortableArchiveEvents(bounded)) received.push(...event.records);
+  assert.equal(received[0].customFields.room, "Комната 12\tα");
+  assert.deepEqual(received[0].customFields.values, [5, false, null]);
+  assert.equal(received[1].manufacturer, "Test");
+  for (const tail of ["{},", '{"ignored":[0,]},"snapshots":[]}', '{},"format":"OTHER"}']) {
+    const invalid = new globalThis.Blob([prefix + tail]);
+    await inspectPortableArchiveHeader(invalid, { stopAfterHeader: true });
+    await assert.rejects(async () => { for await (const event of readPortableArchiveEvents(invalid)) void event; }, /JSON|повторное поле/);
+  }
+});
+
 test("reference MAC Analyzer full-json v2 archives stream into normalized Next records", async () => {
   const sourceArchive = {
     format: "mac-analyzer-full-json", version: 2, exportedAt: "2026-10-15T00:00:00Z",
