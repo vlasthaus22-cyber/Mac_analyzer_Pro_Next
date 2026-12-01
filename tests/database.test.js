@@ -8855,6 +8855,41 @@ test("snapshot history analytics cache is signed, readable, and invalidated on n
   assert.equal(await database.loadSnapshotHistoryCache(signature), null);
 });
 
+test("analytics cache persists the exact archive-backed scope across reopening", async () => {
+  const name = `analytics-archive-cache-${crypto.randomUUID()}`;
+  const database = new Database(name);
+  const source = new Database(`analytics-archive-source-${crypto.randomUUID()}`);
+  const date = "2026-01-01T00:00:00Z";
+  await source.saveFinal({ id: "archive-only", createdAt: date, devices: [] });
+  const file = await new globalThis.Response(source.exportArchiveStream()).blob();
+  const header = await inspectPortableArchiveHeader(file, { stopAfterHeader: true });
+  const archive = await database.importArchiveEvents(header, readPortableArchiveEvents(file, {
+    analyticsOnly: true,
+  }), { analyticsPreviewName: "history.madb.json" });
+  await database.saveFinal({ id: "current", createdAt: "2026-01-02T00:00:00Z", devices: [] });
+  await database.saveFinal({ id: "hidden", createdAt: "2026-01-03T00:00:00Z", devices: [] });
+  await database.markExternalSnapshotArchive("hidden.madb.json", ["hidden"]);
+  const archiveIds = [archive.id, archive.id, "missing"];
+  await database.setSetting("analyticsAttachedArchiveIds", archiveIds);
+  const catalog = await database.analyticsSnapshotCatalog(await database.listSnapshots(), { selectedArchiveIds: archiveIds });
+  assert.deepEqual(catalog.snapshots.map(({ id }) => id), ["archive-only", "current"]);
+  const scope = catalog.snapshots.map((snapshot) => ({
+    id: snapshot.id,
+    archiveId: catalog.sources.get(snapshot.id)?.archiveId || "",
+    signature: finalAnalyticsIndexSignature(snapshot),
+  }));
+  const value = { history: { snapshots: 2 } };
+  assert.equal(await database.saveSnapshotHistoryCache("attached-scope", value, {}, { scope }), true);
+  database.connection.close();
+  const reopened = new Database(name);
+  assert.deepEqual(await reopened.availableAnalyticsArchiveIds(await reopened.getSetting("analyticsAttachedArchiveIds")), [archive.id]);
+  assert.deepEqual(await reopened.loadSnapshotHistoryCache("attached-scope"), value);
+  assert.equal(await reopened.loadSnapshotHistoryCache("hidden-scope"), null);
+  await reopened.deleteLocalArchive(archive.id);
+  assert.equal(await reopened.saveSnapshotHistoryCache("attached-scope", value, {}, { scope }), false);
+  assert.deepEqual(await reopened.availableAnalyticsArchiveIds(archiveIds), []);
+});
+
 test("full Dashboard report restores from the signed cache after reopening IndexedDB", async () => {
   const name = `dashboard-report-restart-${crypto.randomUUID()}`;
   const database = new Database(name);

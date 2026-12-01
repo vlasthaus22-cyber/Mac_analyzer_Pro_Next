@@ -467,6 +467,61 @@ export function modelPrefixAnalyticsContent(result) {
 }
 
 const chartInstances = new WeakMap();
+const chartTables = new WeakMap();
+const chartNumber = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+const displayChartNumber = (value) => chartNumber.format(value);
+
+function showChartTable(canvas, labels, datasets, dates) {
+  const frame = canvas.parentElement;
+  const document = canvas.ownerDocument;
+  if (!document || !frame?.classList.contains("chart-frame")) return;
+  let details = chartTables.get(canvas);
+  if (!details) {
+    details = document.createElement("details");
+    details.className = "chart-data";
+    details.dataset.chartData = canvas.id;
+    const summary = document.createElement("summary");
+    summary.textContent = "Данные таблицей";
+    const content = document.createElement("div");
+    details.append(summary, content);
+    frame.parentElement.append(details);
+    chartTables.set(canvas, details);
+  }
+  const content = details.lastElementChild;
+  const pageSize = 50;
+  let page = 0;
+  const paint = () => {
+    const start = page * pageSize;
+    const end = Math.min(start + pageSize, labels.length);
+    const rows = labels.slice(start, end).map((label, offset) => {
+      const index = start + offset;
+      const date = dates?.[index];
+      return `<tr><th scope="row">${escapeHtml(label)}</th>${dates ? `<td>${escapeHtml(formatChartDate(date, true))}</td>` : ""}${datasets.map(({ data }) => `<td>${displayChartNumber(data[index])}</td>`).join("")}</tr>`;
+    }).join("");
+    content.innerHTML = `<div class="table-scroll"><table class="data-table"><thead><tr><th scope="col">Подпись</th>${dates ? '<th scope="col">Дата снимка</th>' : ""}${datasets.map(({ label }) => `<th scope="col">${escapeHtml(label)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`;
+    if (labels.length <= pageSize) return;
+    const controls = document.createElement("div");
+    controls.className = "action-row chart-data-pages";
+    const makeButton = (text, step, disabled) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "button secondary";
+      button.textContent = text;
+      button.disabled = disabled;
+      button.onclick = () => { page += step; paint(); };
+      return button;
+    };
+    const status = document.createElement("span");
+    status.textContent = `${start + 1}–${end} из ${labels.length}`;
+    status.setAttribute("role", "status");
+    controls.append(makeButton("Назад", -1, start === 0), status, makeButton("Дальше", 1, end === labels.length));
+    content.append(controls);
+  };
+  details.ontoggle = () => { if (details.open && !content.hasChildNodes()) paint(); };
+  details.hidden = false;
+  content.replaceChildren();
+  if (details.open) paint();
+}
 
 export function setChartState(canvas, message = "", error = false) {
   if (!canvas) return;
@@ -474,6 +529,12 @@ export function setChartState(canvas, message = "", error = false) {
     chartInstances.get(canvas)?.destroy?.();
     chartInstances.delete(canvas);
     globalThis.Chart?.getChart?.(canvas)?.destroy?.();
+    const details = chartTables.get(canvas);
+    if (details) {
+      details.hidden = true;
+      details.ontoggle = null;
+      details.lastElementChild.replaceChildren();
+    }
   }
   const parent = canvas.parentElement;
   const container = parent?.classList?.contains("chart-frame") ? parent.parentElement : parent;
@@ -519,32 +580,34 @@ export function drawBars(canvas, items, { positive = "#087f5b", negative = "#c92
     setChartState(canvas);
     const colors = rows.map(({ value }) => value < 0 ? negative : positive);
     const theme = chartThemeColors();
+    canvas.parentElement?.style?.setProperty("--chart-height", horizontal ? `${Math.max(260, Math.min(640, 52 + rows.length * 38))}px` : "");
     const categories = {
-      ticks: { color: theme.text, maxRotation: 0, autoSkip: true, maxTicksLimit: horizontal ? 10 : 5, callback: compactChartTick },
+      ticks: { color: theme.text, maxRotation: 0, autoSkip: true, maxTicksLimit: horizontal ? 12 : 7, callback: horizontal ? wrappedChartTick : compactChartTick },
       grid: { display: false },
     };
     const values = {
       beginAtZero: true,
       ...(Number.isFinite(maximum) && maximum > 0 ? { max: maximum } : {}),
-      ticks: { precision: 0, color: theme.muted, maxTicksLimit: 5 },
+      ticks: { precision: 0, color: theme.muted, maxTicksLimit: 6, callback: displayChartNumber },
       grid: { color: theme.border },
     };
     const chart = new ChartConstructor(context, {
       type: "bar",
       data: {
         labels: rows.map((row) => row.label),
-        datasets: [{ label: datasetLabel, data: rows.map((row) => row.value), backgroundColor: colors, borderColor: colors, borderWidth: 1 }],
+        datasets: [{ label: datasetLabel, data: rows.map((row) => row.value), backgroundColor: colors, borderRadius: 4, maxBarThickness: 26 }],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
         animation: false,
         indexAxis: horizontal ? "y" : "x",
-        plugins: { legend: { display: false }, ...(typeof afterLabel === "function" ? { tooltip: { callbacks: { afterLabel } } } : {}) },
+        plugins: { legend: { display: false }, tooltip: { callbacks: { label: ({ raw }) => `${datasetLabel} · ${displayChartNumber(raw)}`, afterLabel } } },
         scales: horizontal ? { x: values, y: categories } : { x: categories, y: values },
       },
     });
     chartInstances.set(canvas, chart);
+    showChartTable(canvas, chart.data?.labels || rows.map((row) => row.label), [{ label: datasetLabel, data: rows.map((row) => row.value) }]);
     return true;
   } catch (error) {
     chartInstances.get(canvas)?.destroy?.();
@@ -591,12 +654,13 @@ export function drawPie(canvas, items, { datasetLabel = "Устройства", 
         maintainAspectRatio: false,
         animation: false,
         plugins: {
-          legend: { labels: { color: chartThemeColors().text, boxWidth: 9, padding: 5, font: { size: 11 } } },
+          legend: { position: "bottom", labels: { color: chartThemeColors().text, usePointStyle: true, boxWidth: 9, padding: 12, font: { size: 12 } } },
           ...(typeof afterLabel === "function" ? { tooltip: { callbacks: { afterLabel } } } : {}),
         },
       },
     });
     chartInstances.set(canvas, chart);
+    showChartTable(canvas, rows.map((row) => row.label), [{ label: datasetLabel, data: rows.map((row) => row.value) }]);
     return true;
   } catch (error) {
     chartInstances.get(canvas)?.destroy?.();
@@ -625,10 +689,26 @@ function chartThemeColors() {
 
 function compactChartTick(value) {
   const label = String(this.getLabelForValue(value));
-  return label.length > 16 ? label.slice(0, 15) + "…" : label;
+  return formatChartDate(label) || (label.length > 24 ? label.slice(0, 23) + "…" : label);
 }
 
-function drawLineChart(canvas, labels, datasets, title = "", chartType = "line") {
+function wrappedChartTick(value) {
+  const label = String(this.getLabelForValue(value));
+  if (label.length <= 24) return label;
+  const split = label.lastIndexOf(" ", 24);
+  const firstLineEnd = split > 0 ? split : 24;
+  const remainder = label.slice(firstLineEnd).trimStart();
+  return [label.slice(0, firstLineEnd), remainder.length > 24 ? remainder.slice(0, 23) + "…" : remainder];
+}
+
+function formatChartDate(value, full = false) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:T|$)/.exec(String(value || ""));
+  if (!match) return "";
+  const [, year, month, day] = match;
+  return full ? `${day}.${month}.${year}` : `${day}.${month}.${year.slice(-2)}`;
+}
+
+function drawLineChart(canvas, labels, datasets, title = "", chartType = "line", dates) {
   if (!canvas) return false;
   if (Array.isArray(labels) && !labels.length) {
     setChartState(canvas, "Нет данных для построения графика.");
@@ -662,6 +742,9 @@ function drawLineChart(canvas, labels, datasets, title = "", chartType = "line")
           data: dataset.data,
           borderColor: dataset.color || (dataset.tone === "danger" ? colors.danger : colors.primary),
           backgroundColor: dataset.backgroundColor || dataset.color || (dataset.tone === "danger" ? colors.danger : colors.primary),
+          borderWidth: (dataset.type || chartType) === "line" ? 2 : 0,
+          borderRadius: 4,
+          maxBarThickness: 24,
           pointRadius: (dataset.type || chartType) === "line" && labels.length <= 30 ? 3 : 0,
           tension: 0,
         })),
@@ -674,14 +757,19 @@ function drawLineChart(canvas, labels, datasets, title = "", chartType = "line")
         plugins: {
           legend: { display: datasets.length > 1, labels: { color: colors.text } },
           title: { display: Boolean(title), text: title, color: colors.text },
+          tooltip: { callbacks: {
+            afterTitle: ([item]) => formatChartDate(dates?.[item?.dataIndex], true),
+            label: ({ dataset, raw }) => `${dataset.label} · ${displayChartNumber(raw)}`,
+          } },
         },
         scales: {
-          x: { ticks: { color: colors.muted, maxRotation: 0, maxTicksLimit: 5, callback: compactChartTick }, grid: { display: false } },
-          y: { beginAtZero: true, ticks: { precision: 0, color: colors.muted, maxTicksLimit: 5 }, grid: { color: colors.border } },
+          x: { ticks: { color: colors.muted, maxRotation: 0, maxTicksLimit: 8, callback(value) { return formatChartDate(dates?.[value]) || compactChartTick.call(this, value); } }, grid: { display: false } },
+          y: { beginAtZero: chartType === "bar" || labels.length === 1, ticks: { precision: 0, color: colors.muted, maxTicksLimit: 6, callback: displayChartNumber }, grid: { color: colors.border } },
         },
       },
     });
     chartInstances.set(canvas, chart);
+    showChartTable(canvas, labels, datasets, dates);
     return true;
   } catch (error) {
     chartInstances.get(canvas)?.destroy?.();
@@ -690,18 +778,15 @@ function drawLineChart(canvas, labels, datasets, title = "", chartType = "line")
   }
 }
 
-export function drawFinalChangeTrend(canvas, items = []) {
+export function drawFinalChangeTrend(canvas, items = [], dates) {
   const rows = Array.isArray(items) ? items : [];
   return drawLineChart(canvas, rows.map((item) => String(item?.label || "Без даты")), [
     { label: "Добавлено", data: rows.map((item) => Number(item?.added || 0)) },
-    { label: "Отсутствовало", data: rows.map((item) => {
-      const count = Math.abs(Number(item?.absent || 0));
-      return count > 0 ? -count : 0;
-    }), tone: "danger" },
-  ]);
+    { label: "Отсутствовало", data: rows.map((item) => Number(item?.absent || 0)), tone: "danger" },
+  ], "", "bar", dates);
 }
 
-export function drawFinalTotalsTrend(canvas, items = []) {
+export function drawFinalTotalsTrend(canvas, items = [], dates) {
   const rows = Array.isArray(items) ? items : [];
   const previous = Number(rows.at(-2)?.value || 0);
   const current = Number(rows.at(-1)?.value || 0);
@@ -711,7 +796,7 @@ export function drawFinalTotalsTrend(canvas, items = []) {
     : `Было ${previous.toLocaleString("ru-RU")}, стало ${current.toLocaleString("ru-RU")}${previous ? ` (${percentage >= 0 ? "+" : ""}${percentage.toFixed(1)}%)` : ""}`;
   return drawLineChart(canvas, rows.map((item) => String(item?.label || "Без даты")), [
     { label: "Устройств", data: rows.map((item) => Number(item?.value || 0)) },
-  ], title);
+  ], title, "line", dates);
 }
 
 export function drawLegacyDailyStatistics(canvas, rows = []) {

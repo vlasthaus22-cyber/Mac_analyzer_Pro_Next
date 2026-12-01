@@ -1357,7 +1357,6 @@ function handleAppPageHide(event) {
     ],
   });
   if (!cleaned) return;
-  for (const id of state.analyticsArchiveFileIds) database.deleteLocalArchive(id).catch(() => {});
   state.autoSaveTimer = 0;
   state.analyticsAutoRefreshTimer = 0;
   state.engineeringSessionTimer = 0;
@@ -1450,7 +1449,7 @@ async function restoreDataDirectoryArchive({ skipUnchanged = false } = {}) {
       state.dataDirectoryIssue = "";
       return false;
     }
-    await importPortableArchiveFile(file);
+    await importPortableArchiveFile(file, { preserveActiveSnapshot: true, reportProgress: !skipUnchanged });
     await database.setSetting("dataDirectoryArchiveStamp", stamp);
     state.dataDirectoryArchiveWritable = true;
     state.dataDirectoryIssue = "";
@@ -1779,7 +1778,7 @@ async function refreshAnalyticsSnapshotScope(includeArchives = state.showArchive
   button.textContent = includeArchives ? "Скрыть локальные архивы" : "Показать локальные архивы";
   $("#clearAnalyticsArchiveFiles").hidden = !state.analyticsArchiveFileIds.length;
   $("#archiveAnalyticsStatus").textContent = includeArchives || state.analyticsArchiveFileIds.length
-    ? `Подключено архивов · ${catalog.archiveCount}. Доступно снимков · ${catalog.snapshots.length}.`
+    ? `Подключено архивов · ${catalog.archiveCount}. Доступно снимков · ${catalog.snapshots.length}.${state.analyticsArchiveFileIds.length ? " Выбор сохранён для следующего запуска." : ""}`
     : hidden.size ? `Скрыто архивных снимков · ${hidden.size}.` : "";
   if (changed) {
     const previousAnalytics = state.analytics;
@@ -5219,10 +5218,23 @@ async function loadTopologyAggregateNodes(queryId, switchRows, pageSize = 50) {
   }));
 }
 
-async function calculateAnalyticsDetails(analytics, revision, metadata, historySignature, force) {
+function analyticsCacheScope(snapshots) {
+  const sources = state.analyticsSnapshotScope.sources;
+  const scope = snapshots.map((snapshot) => ({
+    id: snapshot.id,
+    archiveId: sources.get(snapshot.id)?.archiveId || "",
+    signature: finalAnalyticsIndexSignature(snapshot),
+  }));
+  const archiveSources = scope.filter(({ archiveId }) => archiveId).map(({ id, archiveId }) => [id, archiveId]);
+  const signature = JSON.stringify(["analytics-scope-v1", snapshotHistorySignature(snapshots, { snapshotsAscending: true }), archiveSources]);
+  return { scope, signature };
+}
+
+async function calculateAnalyticsDetails(analytics, revision, metadata, force) {
   const loading = $("#analyticsLoadingStatus");
   const stage = (message) => { if (loading && state.analyticsRequests.isCurrent(revision)) loading.textContent = message; };
   if (!state.analyticsRequests.isCurrent(revision)) return null;
+  const { signature: historySignature, scope } = analyticsCacheScope(metadata);
   stage("Подготовка истории выбранных снимков объединения…");
   const historyFilters = {
     query: analytics.dashboardFilters?.query || "",
@@ -5258,7 +5270,7 @@ async function calculateAnalyticsDetails(analytics, revision, metadata, historyS
     if (!state.analyticsRequests.isCurrent(revision)) return null;
     if (!history) history = await aggregateSnapshotHistory(metadata, visitHistoryChunks, { filters: historyFilters, snapshotsAscending: true });
     if (!state.analyticsRequests.isCurrent(revision)) return null;
-    await database.saveSnapshotHistoryCache(historySignature, history, historyFilters);
+    await database.saveSnapshotHistoryCache(historySignature, history, historyFilters, { scope });
   }
   if (!state.analyticsRequests.isCurrent(revision)) return null;
   stage("Подготовка сводки выбранного снимка…");
@@ -5271,7 +5283,10 @@ async function calculateAnalyticsDetails(analytics, revision, metadata, historyS
   let dataset = cachedDataset?.snapshotId === datasetCacheSnapshotId ? cachedDataset.dataset : null;
   if (!dataset) {
     const clusterFields = ["vendor", "room", "switchIp"];
-    const clusterQueryId = datasetSnapshotId ? `analytics-final-v2:${datasetCacheSnapshotId}:${JSON.stringify(historyFilters)}` : "";
+    const datasetArchiveId = scope.find(({ id }) => id === datasetSnapshotId)?.archiveId || "";
+    const clusterQueryId = datasetSnapshotId
+      ? `analytics-final-v2:${datasetCacheSnapshotId}:${JSON.stringify([historyFilters, datasetArchiveId, state.ipEnrichmentSettings.historicalAddress])}`
+      : "";
     if (clusterQueryId) await database.clearAnalyticsAggregateQuery(clusterQueryId);
     const datasetCollector = createDatasetAnalyticsCollector({ includeTopologyDevices: false, includeTopologySummary: !clusterQueryId, includeClusters: !clusterQueryId, includeRankings: !clusterQueryId, countFinalRows: true, clusterFields });
     const uniqueDevice = createUniqueAnalyticsDeviceFilter();
@@ -5358,6 +5373,7 @@ async function calculateAnalyticsDetails(analytics, revision, metadata, historyS
       stage("Сохранение рассчитанной сводки Dashboard…");
     }
     if (datasetSnapshotId) await database.saveAnalyticsCache(datasetCacheKey, historySignature, { snapshotId: datasetCacheSnapshotId, dataset }, 14, {
+      scope,
       onProgress: ({ phase }) => {
         const labels = {
           started: "Сохранение сводки: открыта транзакция…",
@@ -5384,6 +5400,7 @@ async function calculateAnalyticsDetails(analytics, revision, metadata, historyS
   return {
     weekly: history.weekly,
     snapshotChanges: history.snapshotChanges,
+    snapshotChangeDates: metadata.slice(1).map(({ createdAt }) => createdAt),
     totals: history.totals,
     churn: history.churn,
     history: history.history,
@@ -5391,11 +5408,11 @@ async function calculateAnalyticsDetails(analytics, revision, metadata, historyS
   };
 }
 
-function scheduleAnalyticsDetails(analytics, revision, metadata, historySignature, force) {
+function scheduleAnalyticsDetails(analytics, revision, metadata, force) {
   $("#analyticsLoadingStatus").hidden = false;
   return runAnalyticsInStages({
     calculatePair: async () => analytics,
-    calculateDetails: (pair) => calculateAnalyticsDetails(pair, revision, metadata, historySignature, force),
+    calculateDetails: (pair) => calculateAnalyticsDetails(pair, revision, metadata, force),
     isCurrent: () => state.analyticsRequests.isCurrent(revision) && state.analytics === analytics,
     paintSummary: paintAnalyticsSummary,
     paintDetails: (pair, details) => {
@@ -5419,37 +5436,45 @@ function scheduleAnalyticsDetails(analytics, revision, metadata, historySignatur
 
 async function ensureDashboardComparisonIndex(metadata, baselineMetadata, isCurrent = () => true, onProgress = () => {}) {
   if (!baselineMetadata) return { snapshotId: "", signature: "", restoredFieldCount: 0, ambiguousMatchCount: 0 };
+  const sources = state.analyticsSnapshotScope.sources;
+  const indexFor = (snapshot) => {
+    const archiveId = sources.get(snapshot.id)?.archiveId;
+    const signature = finalAnalyticsIndexSignature(snapshot);
+    return archiveId
+      ? { id: `__mac_analyzer_archive_index__:${archiveId}:${snapshot.id}`, signature: JSON.stringify([archiveId, signature]) }
+      : { id: snapshot.id, signature };
+  };
   const baselineIndex = metadata.indexOf(baselineMetadata);
-  const baselineSignature = finalAnalyticsIndexSignature(baselineMetadata);
+  const baseline = indexFor(baselineMetadata);
   if (baselineIndex <= 0) {
-    if (!await database.hasFinalAnalyticsIndex(baselineMetadata.id, baselineSignature, FINAL_ANALYTICS_INDEX_SCHEMA_VERSION)) {
+    if (!await database.hasFinalAnalyticsIndex(baseline.id, baseline.signature, FINAL_ANALYTICS_INDEX_SCHEMA_VERSION)) {
       await database.saveFinalAnalyticsIndexFromSnapshot(
-        baselineMetadata.id,
-        baselineSignature,
+        baseline.id,
+        baseline.signature,
         (visit) => database.forEachSnapshotChunk(baselineMetadata.id, visit),
         compactComparisonDevice,
         FINAL_ANALYTICS_INDEX_SCHEMA_VERSION,
       );
     }
-    return { snapshotId: baselineMetadata.id, signature: baselineSignature, restoredFieldCount: 0, ambiguousMatchCount: 0 };
+    return { snapshotId: baseline.id, signature: baseline.signature, restoredFieldCount: 0, ambiguousMatchCount: 0 };
   }
 
   const historyMetadata = metadata.slice(0, baselineIndex);
-  const indexedSnapshotId = `__mac_analyzer_comparison_backfill__:${baselineMetadata.id}`;
+  const indexedSnapshotId = `__mac_analyzer_comparison_backfill__:${baseline.id}`;
   const indexedSignature = JSON.stringify([
     "comparison-backfill-index",
-    baselineSignature,
-    historyMetadata.map((snapshot) => finalAnalyticsIndexSignature(snapshot)),
+    baseline.signature,
+    historyMetadata.map((snapshot) => indexFor(snapshot).signature),
   ]);
   let indexMetadata = await database.finalAnalyticsIndexMetadata(indexedSnapshotId, indexedSignature, FINAL_ANALYTICS_INDEX_SCHEMA_VERSION);
   for (let historyIndex = 0; !indexMetadata && historyIndex < historyMetadata.length; historyIndex += 1) {
     const snapshot = historyMetadata[historyIndex];
-    const historySignature = finalAnalyticsIndexSignature(snapshot);
+    const { id, signature } = indexFor(snapshot);
     onProgress({ stage: "history-index", processed: historyIndex, total: historyMetadata.length, snapshot });
-    if (!await database.hasFinalAnalyticsIndex(snapshot.id, historySignature, FINAL_ANALYTICS_INDEX_SCHEMA_VERSION)) {
+    if (!await database.hasFinalAnalyticsIndex(id, signature, FINAL_ANALYTICS_INDEX_SCHEMA_VERSION)) {
       await database.saveFinalAnalyticsIndexFromSnapshot(
-        snapshot.id,
-        historySignature,
+        id,
+        signature,
         (visit) => database.forEachSnapshotChunk(snapshot.id, visit),
         compactComparisonDevice,
         FINAL_ANALYTICS_INDEX_SCHEMA_VERSION,
@@ -5480,13 +5505,10 @@ async function ensureDashboardComparisonIndex(metadata, baselineMetadata, isCurr
           {
             inPlace: true,
             historySnapshotsAscending: true,
-            resolveSnapshotIdentityIndex: (snapshot, devices) => database.buildFinalAnalyticsIdentityIndex(
-              snapshot.id,
-              finalAnalyticsIndexSignature(snapshot),
-              FINAL_ANALYTICS_INDEX_SCHEMA_VERSION,
-              devices,
-              historicalIdentityLookupCache,
-            ),
+            resolveSnapshotIdentityIndex: (snapshot, devices) => {
+              const { id, signature } = indexFor(snapshot);
+              return database.buildFinalAnalyticsIdentityIndex(id, signature, FINAL_ANALYTICS_INDEX_SCHEMA_VERSION, devices, historicalIdentityLookupCache);
+            },
             onProgress: (progress) => onProgress({ stage: "backfill-history", ...progress }),
           },
         );
@@ -5642,6 +5664,8 @@ async function renderAnalytics(force = false) {
     const previousRoomChangeIndex = state.analytics?.roomChangeIndex;
     state.analytics = null;
     $(".analytics-groups").hidden = true;
+    $("#dashboardFleetTrend").hidden = true;
+    setChartState($("#totalChart"), "Нет снимков для графика.");
     clearDashboardRoomChangeIndex(previousRoomChangeIndex);
     displayedDashboard = null;
     $("#analyticsKpis").textContent = state.analyticsSnapshotScope.hidden.size
@@ -5660,11 +5684,15 @@ async function renderAnalytics(force = false) {
       return;
     }
     const cachedMetadata = state.analyticsSnapshotScope.snapshots;
-    return scheduleAnalyticsDetails(state.analytics, revision, cachedMetadata, snapshotHistorySignature(cachedMetadata, { snapshotsAscending: true }), false);
+    return scheduleAnalyticsDetails(state.analytics, revision, cachedMetadata, false);
   }
   const revision = state.analyticsRequests.begin();
   const metadata = state.analyticsSnapshotScope.snapshots;
   const historySignature = snapshotHistorySignature(metadata, { snapshotsAscending: true });
+  const totals = buildSnapshotTotalSeries(metadata, { snapshotsAscending: true });
+  const snapshotDates = metadata.map(({ createdAt }) => createdAt);
+  $("#dashboardFleetTrend").hidden = false;
+  drawFinalTotalsTrend($("#totalChart"), totals, snapshotDates);
   const pair = resolveDashboardSnapshotPair(metadata, {
     comparisonMode: $("#dashboardComparisonMode").value,
     comparisonDateFrom: $("#dashboardComparisonDateFrom").value,
@@ -5764,7 +5792,8 @@ async function renderAnalytics(force = false) {
   analytics.dashboardFilters = dashboardFilters;
   analytics.unassignedPositionMask = missingPositionMask || currentStatusMask;
   analytics.comparisonPairSignature = JSON.stringify([historySignature, previousMetadata?.id || "", currentMetadata?.id || "", dashboardFilters]);
-  analytics.totals = buildSnapshotTotalSeries(metadata, { snapshotsAscending: true });
+  analytics.totals = totals;
+  analytics.snapshotDates = snapshotDates;
   state.analyticsClusterPage = 0;
   state.analyticsClusterCursors = [null];
   state.analyticsTopologyPage = 0;
@@ -5785,7 +5814,7 @@ async function renderAnalytics(force = false) {
   if (previousRoomChangeIndex?.queryId !== analytics.roomChangeIndex?.queryId) {
     await clearDashboardRoomChangeIndex(previousRoomChangeIndex);
   }
-  scheduleAnalyticsDetails(analytics, revision, metadata, historySignature, force);
+  scheduleAnalyticsDetails(analytics, revision, metadata, force);
 }
 
 function showAnalyticsFallback(error, candidate = state.analytics) {
@@ -5876,15 +5905,16 @@ async function renderDataQualityHistory(offset = state.dataQualityHistoryOffset)
 async function renderTemporalStatistics(force = false) {
   const period = $("#temporalPeriodSelect").value || "day";
   const rangeDays = Number($("#temporalRangeSelect").value || 30);
-  const signature = snapshotHistorySignature(state.analyticsSnapshotScope.snapshots, { snapshotsAscending: true });
-  const snapshots = selectTemporalSnapshotWindow(state.analyticsSnapshotScope.snapshots, { rangeDays, snapshotsAscending: true });
+  const allSnapshots = state.analyticsSnapshotScope.snapshots;
+  const { scope, signature } = analyticsCacheScope(allSnapshots);
+  const snapshots = selectTemporalSnapshotWindow(allSnapshots, { rangeDays, snapshotsAscending: true });
   const historyFilters = {
     query: state.analyticsDashboardSettings.filters.query,
     manufacturer: state.analyticsDashboardSettings.filters.manufacturer,
     room: state.analyticsDashboardSettings.filters.room,
   };
   const filtersSignature = JSON.stringify(historyFilters);
-  const windowSignature = JSON.stringify([snapshotHistorySignature(snapshots, { snapshotsAscending: true }), filtersSignature]);
+  const windowSignature = JSON.stringify([signature, snapshots[0]?.id || "", snapshots.at(-1)?.id || "", filtersSignature]);
   const requestKey = JSON.stringify([state.temporalDataRevision, signature, filtersSignature, period, rangeDays, windowSignature, Boolean(force)]);
   return reuseInFlightRequest(state.temporalStatisticsRequests, requestKey, async () => {
   const revision = ++state.temporalRevision;
@@ -5973,7 +6003,7 @@ async function renderTemporalStatistics(force = false) {
     const result = await accumulator.finish();
     if (revision !== state.temporalRevision) return;
     temporalStage("Временная статистика: сохранение локального кеша…");
-    await database.saveAnalyticsCache(cacheKey, signature, { windowSignature, result }, 1);
+    await database.saveAnalyticsCache(cacheKey, signature, { windowSignature, result }, 1, { scope });
     if (revision !== state.temporalRevision) return;
     state.temporalStatistics = result;
     state.temporalStatisticsWindowSignature = windowSignature;
@@ -6842,7 +6872,7 @@ function paintAnalyticsSummary(analytics) {
   $("#roomOccupancyStatus").textContent = "Сводка выбранного снимка рассчитывается…";
   $("#analyticsReportPreview").textContent = "Сводка выбранного снимка рассчитывается…";
   $("#exportAnalyticsReportButton").disabled = true;
-  drawFinalTotalsTrend($("#totalChart"), analytics.totals || []);
+  drawFinalTotalsTrend($("#totalChart"), analytics.totals || [], analytics.snapshotDates);
   renderKpis($("#analyticsKpis"), analytics.kpis, {
     devices: async () => {
       const selected = await selectDashboardKpiStatus("devices", analytics);
@@ -6876,7 +6906,7 @@ function drawDashboardStatusCharts(analytics) {
   for (const chart of model.charts) {
     if (chart.key === "chart:vendors") $("#dashboardStatusVendorScope").textContent = chart.summary;
     const canvas = $(canvasByKey[chart.key]);
-    if (chart.key === "chart:totals") drawFinalTotalsTrend(canvas, analytics.totals);
+    if (chart.key === "chart:totals") drawFinalTotalsTrend(canvas, analytics.totals, analytics.snapshotDates);
     else drawBars(canvas, chart.items, { horizontal: true, datasetLabel: chart.key === "chart:fields" ? "Изменений" : "Устройств" });
   }
 }
@@ -6925,8 +6955,8 @@ function paintAnalyticsDetails(analytics) {
     withoutRoom: analytics.kpis.withoutRoom.toLocaleString("ru-RU"),
   });
   drawWeekly($("#weeklyChart"), analytics.weekly);
-  drawFinalChangeTrend($("#presenceChart"), analytics.snapshotChanges);
-  drawFinalTotalsTrend($("#totalChart"), analytics.totals);
+  drawFinalChangeTrend($("#presenceChart"), analytics.snapshotChanges, analytics.snapshotChangeDates);
+  drawFinalTotalsTrend($("#totalChart"), analytics.totals, analytics.snapshotDates);
   const vendorShareItems = pyqtVendorShareChartItems(analytics.dataset);
   const vendorShareTotal = vendorShareItems.reduce((sum, item) => sum + item.value, 0);
   drawPie($("#pyqtVendorShareChart"), vendorShareItems, {
@@ -6946,9 +6976,10 @@ function paintAnalyticsDetails(analytics) {
     },
   });
   const roomDistributionItems = pyqtRoomDistributionChartItems(analytics.dataset);
-  drawBars($("#pyqtRoomDistributionChart"), roomDistributionItems, { datasetLabel: "Устройства по помещениям" });
+  drawBars($("#pyqtRoomDistributionChart"), roomDistributionItems, { horizontal: true, datasetLabel: "Устройства по помещениям" });
   const fieldCoverageItems = pyqtFieldCoverageChartItems(analytics.dataset);
   drawBars($("#pyqtFieldCoverageChart"), fieldCoverageItems, {
+    horizontal: true,
     maximum: 100,
     datasetLabel: "Заполненность (%)",
     afterLabel: ({ dataIndex }) => {
@@ -9616,13 +9647,13 @@ async function importLegacyPyQtSettings(file) {
   $("#pyqtSettingsImportStatus").textContent = `Перенесены совместимые локальные настройки (${applied}). Путь к файлу настроек не сохраняется.${mappingFileNote}${ignored}`;
 }
 
-async function importPortableArchiveFile(file, { targetDatabase = database, header: knownHeader = null } = {}) {
+async function importPortableArchiveFile(file, { targetDatabase = database, header: knownHeader = null, preserveActiveSnapshot = false, reportProgress = true } = {}) {
   if (file.size > MAX_PORTABLE_ARCHIVE_BYTES) throw new Error("Архив больше допустимого размера 4 ГиБ");
   const header = knownHeader || await inspectPortableArchiveHeader(file, { stopAfterHeader: true });
   await targetDatabase.importArchiveEvents(header, readPortableArchiveEvents(file, {
     sourceFormat: header.sourceFormat || "",
-    onProgress: ({ collection, recordsRead }) => progress(15, `${collection}: ${recordsRead.toLocaleString("ru-RU")} записей`, "Импорт архива"),
-  }));
+    ...(reportProgress ? { onProgress: ({ collection, recordsRead }) => progress(15, `${collection}: ${recordsRead.toLocaleString("ru-RU")} записей`, "Импорт архива") } : {}),
+  }), { preserveActiveSnapshot });
   if (targetDatabase !== database) return header;
   state.legacyWorkspaceSources = normalizeLegacyWorkspaceFiles(await targetDatabase.getSetting("legacyAppSetting:sourceFiles", []));
   renderLegacyWorkspaceSources();
@@ -9652,12 +9683,16 @@ async function setAnalyticsArchiveFiles(files) {
       }), { analyticsPreviewName: file.name });
       selected.push(archive.id);
     }
+    await database.setSetting("analyticsAttachedArchiveIds", selected);
     state.analyticsArchiveFileIds = selected;
     await refreshAnalyticsSnapshotScope(false);
     applied = true;
     if ($(".nav-button.active")?.dataset.view === "analytics") await renderAnalytics(false);
   } catch (error) {
-    if (!applied) state.analyticsArchiveFileIds = previous;
+    if (!applied) {
+      state.analyticsArchiveFileIds = previous;
+      await database.setSetting("analyticsAttachedArchiveIds", previous);
+    }
     status.textContent = error?.message || "Не удалось подключить файлы архивов.";
     throw error;
   } finally {
@@ -12591,7 +12626,8 @@ async function bootstrap() {
   await initializeEngineeringMode();
   await restoreWorkspaceState();
   await loadAnalyticsDashboardSettings();
-  await restoreDataDirectoryArchive({ skipUnchanged: true });
+  const cachedArchiveIds = await database.getSetting("analyticsAttachedArchiveIds", []);
+  state.analyticsArchiveFileIds = await database.availableAnalyticsArchiveIds(cachedArchiveIds);
   state.sourceMappingPreferences = normalizeSourceMappingPreferences(await database.getSetting("sourceMappingPreferences", {}));
   await restoreWorkspaceSourceHandles().catch(showError);
   await restoreWorkspaceBatchDirectories().catch(showError);
@@ -12652,6 +12688,9 @@ async function bootstrap() {
   bundledOuiInitialization = Promise.all([ensureBundledOui({ reportProgress: false }), loadBundledIeeeIndex()]);
   bundledOuiInitialization.catch(showError);
   const maintenance = async () => {
+    if (await restoreDataDirectoryArchive({ skipUnchanged: true })) {
+      await refreshDatabaseState({ synchronizeArchive: false, verifyFinalIntegrity: "keys", startup: true });
+    }
     await renderMacOptions();
     await renderIpMappings();
     await renderLocalArchiveList(true);

@@ -1915,11 +1915,47 @@ export class Database {
     return record?.schemaVersion === schemaVersion && record.signature === signature ? record.value : null;
   }
 
-  async saveSnapshotHistoryCache(signature, value, filters = {}) {
-    return this.saveAnalyticsCache(snapshotHistoryCacheKey(filters), signature, value, SNAPSHOT_HISTORY_CACHE_SCHEMA);
+  async saveSnapshotHistoryCache(signature, value, filters = {}, options) {
+    return this.saveAnalyticsCache(snapshotHistoryCacheKey(filters), signature, value, SNAPSHOT_HISTORY_CACHE_SCHEMA, options);
   }
 
-  async saveAnalyticsCache(key, signature, value, schemaVersion = 1, { onProgress = null } = {}) {
+  async #saveScopedAnalyticsCache(key, signature, value, schemaVersion, scope, onProgress) {
+    const db = await this.open();
+    const tx = db.transaction(["snapshots", "archives", "archiveRecords", "analyticsCache"], "readwrite");
+    const done = transactionDone(tx);
+    void done.catch(() => {});
+    try {
+      onProgress?.({ phase: "started" });
+      const archiveIds = [...new Set(scope.map(({ archiveId }) => archiveId).filter(Boolean))];
+      const archives = await Promise.all(archiveIds.map((id) => requestResult(tx.objectStore("archives").get(id))));
+      if (archives.some((archive) => archive?.status !== "ready")) {
+        await done;
+        return false;
+      }
+      const snapshots = await Promise.all(scope.map(async ({ id, archiveId }) => archiveId
+        ? decodeLocalArchiveRecord(await requestResult(tx.objectStore("archiveRecords").get([archiveId, "snapshots", JSON.stringify(id)])))?.value
+        : requestResult(tx.objectStore("snapshots").get(id))));
+      if (snapshots.some((snapshot, index) => !snapshot || finalAnalyticsIndexSignature(snapshot) !== scope[index].signature)) {
+        await done;
+        return false;
+      }
+      onProgress?.({ phase: "serialize-start" });
+      const cleanValue = serializable(value);
+      onProgress?.({ phase: "serialize-complete" });
+      await requestResult(tx.objectStore("analyticsCache").put({ key, schemaVersion, signature, value: cleanValue, updatedAt: new Date().toISOString() }));
+      onProgress?.({ phase: "put-complete" });
+      await done;
+      onProgress?.({ phase: "complete" });
+      return true;
+    } catch (error) {
+      try { tx.abort(); } catch {}
+      await done.catch(() => {});
+      throw error;
+    }
+  }
+
+  async saveAnalyticsCache(key, signature, value, schemaVersion = 1, { onProgress = null, scope = null } = {}) {
+    if (scope) return this.#saveScopedAnalyticsCache(key, signature, value, schemaVersion, scope, onProgress);
     const db = await this.open();
     const tx = db.transaction(["snapshots", "analyticsCache"], "readwrite");
     const done = transactionDone(tx);
@@ -8551,6 +8587,17 @@ export class Database {
     const record = await requestResult(tx.objectStore("archives").get(archiveId));
     await transactionDone(tx);
     return record?.status === "ready" ? record : null;
+  }
+
+  async availableAnalyticsArchiveIds(ids) {
+    if (!Array.isArray(ids)) return [];
+    const db = await this.open();
+    const tx = db.transaction("archives", "readonly");
+    const store = tx.objectStore("archives");
+    const uniqueIds = [...new Set(ids.filter((id) => typeof id === "string" && id.length > 0))];
+    const records = await Promise.all(uniqueIds.map((id) => requestResult(store.get(id))));
+    await transactionDone(tx);
+    return records.filter((record) => record?.status === "ready" && record.analyticsPreview).map(({ id }) => id);
   }
 
   async createLocalArchive(name = "", { readLegacyTaskQueueFile, hideFromAnalytics = false, onProgress = () => {} } = {}) {

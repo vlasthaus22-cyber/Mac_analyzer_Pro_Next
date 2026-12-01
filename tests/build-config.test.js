@@ -708,8 +708,8 @@ test("temporal analytics uses disposable IndexedDB sets and cleans them after ev
   assert.match(app, /macStore: database/);
   assert.match(app, /queryId: `temporal:\$\{crypto\.randomUUID\(\)\}`/);
   assert.match(app, /await accumulator\.observeChunk\(devices\)/);
-  assert.match(app, /selectTemporalSnapshotWindow\(state\.analyticsSnapshotScope\.snapshots, \{ rangeDays, snapshotsAscending: true \}\)/);
-  assert.match(app, /snapshotHistorySignature\(state\.analyticsSnapshotScope\.snapshots, \{ snapshotsAscending: true \}\)/);
+  assert.match(app, /analyticsCacheScope\(allSnapshots\)[\s\S]*?selectTemporalSnapshotWindow\(allSnapshots, \{ rangeDays, snapshotsAscending: true \}\)/);
+  assert.match(app, /function analyticsCacheScope\(snapshots\)[\s\S]*?snapshotHistorySignature\(snapshots, \{ snapshotsAscending: true \}\)/);
   assert.match(html, /id="temporalRangeSelect"[\s\S]*?value="30"[\s\S]*?value="90"[\s\S]*?value="365"/);
   assert.match(statistics, /export function selectTemporalSnapshotWindow\(/);
   assert.match(app, /finally\s*\{\s*temporalStage\("Временная статистика: очистка временных MAC-индексов…"\);\s*await accumulator\.cleanup\(\(\{ phase, removed \}\) => temporalStage\(phase === "start"[\s\S]*?\)\);\s*\}/);
@@ -792,7 +792,7 @@ test("PyQt notification config import is bounded, local, disabled by default, an
   assert.match(migration, /email: \{[\s\S]*?enabled: false[\s\S]*?telegram: \{ enabled: false[\s\S]*?slack: \{ enabled: false \}/);
 });
 
-test("data-directory archive restores before Final recovery without deleting browser state", () => {
+test("data-directory archive restores after the first screen and preserves the active Final", () => {
   const app = readFileSync("src/app.js", "utf8");
   const bootstrap = app.slice(app.indexOf("async function bootstrap()"));
   const restore = app.slice(app.indexOf("async function restoreDataDirectoryArchive("), app.indexOf("\nasync function synchronizeDataDirectoryArchiveOnce()"));
@@ -800,12 +800,13 @@ test("data-directory archive restores before Final recovery without deleting bro
   const restoreCall = bootstrap.indexOf("await restoreDataDirectoryArchive({ skipUnchanged: true })");
   const finalRecovery = bootstrap.indexOf("const finalRecovery = await database.recoverActiveSnapshot()");
   assert.ok(databaseOpen >= 0 && databaseOpen < restoreCall, "open IndexedDB before checking the retained directory handle");
-  assert.ok(restoreCall < finalRecovery, "restore additive archive records before active Final recovery");
+  const ready = bootstrap.indexOf('document.documentElement.dataset.appReady = "true"');
+  assert.ok(finalRecovery < ready && ready < restoreCall, "show the local Final before archive maintenance");
   assert.match(restore, /state\.dataDirectoryHandle = await database\.dataDirectoryHandle\(\)/);
   assert.match(restore, /state\.dataDirectoryPermission = await queryDirectoryPermission\(state\.dataDirectoryHandle\)/);
   assert.match(readFileSync("src/data/data-directory.js", "utf8"), /async function queryDirectoryPermission\(handle\)\s*\{[^}]*try\s*\{[^}]*await handle\.queryPermission\(\{ mode: "readwrite" \}\)[^}]*\}\s*catch\s*\{[^}]*return "unavailable"/);
   assert.ok(restore.indexOf("if (state.dataDirectoryPermission !== \"granted\") return false") < restore.indexOf("getDirectoryArchiveFile(state.dataDirectoryHandle)"));
-  assert.match(restore, /await importPortableArchiveFile\(file\)/);
+  assert.match(restore, /await importPortableArchiveFile\(file, \{ preserveActiveSnapshot: true, reportProgress: !skipUnchanged \}\)/);
   assert.match(restore, /Автовосстановление не выполнено; файл не перезаписан/);
   assert.doesNotMatch(restore, /clearFinalHistory|deleteSnapshot|deleteDatabase/);
 });
@@ -1813,7 +1814,7 @@ test("analytics dashboard persists engineer-only auto-refresh and skips hidden t
   assert.match(app, /analyticsSettingsButton\.hidden = !engineer/);
   assert.match(settings, /MAX_ANALYTICS_REFRESH_SECONDS = 300/);
   assert.equal((html.match(/<details class="analytics-group" open>/g) || []).length, 3);
-  assert.match(html, /<span>Ключевые графики<\/span>/);
+  assert.match(html, /<span>Динамика сети<\/span>/);
   assert.match(html, /<span>Состав и качество данных<\/span>/);
   assert.match(html, /<span>Расширенная аналитика<\/span>/);
   for (const panel of ["dashboardStatusTotalsChart", "datasetOverview", "clusterSummary", "topologySummary", "weeklyChart", "presenceChart", "totalChart", "vendorRanking", "modelRanking", "churnRanking", "changeTable"]) {
@@ -1906,8 +1907,8 @@ test("weekly history chart stays independent from the configurable status chart 
   assert.match(app, /collectPresenceTransitions\(mac, state\.analyticsSnapshotScope\.snapshots,[\s\S]*?forEachSnapshotChunk\(snapshotId, visit\)/);
   assert.match(app, /filters: analytics\.dashboardFilters \|\| \{\}/);
   assert.match(analytics, /export async function collectPresenceTransitions\(/);
-  assert.match(app, /drawFinalChangeTrend\(\$\("#presenceChart"\), analytics\.snapshotChanges\)/);
-  assert.match(app, /drawFinalTotalsTrend\(\$\("#totalChart"\), analytics\.totals\)/);
+  assert.match(app, /drawFinalChangeTrend\(\$\("#presenceChart"\), analytics\.snapshotChanges, analytics\.snapshotChangeDates\)/);
+  assert.match(app, /drawFinalTotalsTrend\(\$\("#totalChart"\), analytics\.totals, analytics\.snapshotDates\)/);
 });
 
 test("absence KPI, chart, and detail page use the selected Final comparison result", () => {
@@ -2349,8 +2350,8 @@ test("first and history-backfilled Dashboard comparisons stream both Final sides
   const database = readFileSync("src/data/database.js", "utf8");
   const compact = readFileSync("src/core/compact-final-analytics.js", "utf8");
   assert.match(app, /async function ensureDashboardComparisonIndex\([\s\S]*?if \(baselineIndex <= 0\)/);
-  assert.match(app, /__mac_analyzer_comparison_backfill__:\$\{baselineMetadata\.id\}/);
-  assert.match(app, /resolveSnapshotIdentityIndex: \(snapshot, devices\) => database\.buildFinalAnalyticsIdentityIndex/);
+  assert.match(app, /__mac_analyzer_comparison_backfill__:\$\{baseline\.id\}/);
+  assert.match(app, /resolveSnapshotIdentityIndex: \(snapshot, devices\) => \{\s*const \{ id, signature \} = indexFor\(snapshot\);\s*return database\.buildFinalAnalyticsIdentityIndex\(id, signature,/);
   assert.match(app, /saveFinalAnalyticsIndexFromSnapshot\(/);
   assert.match(app, /buildFinalAnalyticsIdentityIndex\(/);
   const identityLookup = database.match(/async buildFinalAnalyticsIdentityIndex\([\s\S]*?\n  async findFinalAnalyticsIdentityCandidates/)?.[0] || "";
@@ -2401,13 +2402,13 @@ test("selected-pair analytics paints the complete metadata fleet trend before lo
   const summaryStart = app.indexOf("function paintAnalyticsSummary(analytics)");
   const summaryEnd = app.indexOf("function paintAnalyticsDetails(analytics)", summaryStart);
   const summary = app.slice(summaryStart, summaryEnd);
-  const metadataTrendIndex = app.indexOf("analytics.totals = buildSnapshotTotalSeries(metadata, { snapshotsAscending: true })");
+  const metadataTrendIndex = app.indexOf('drawFinalTotalsTrend($("#totalChart"), totals, snapshotDates)');
+  const comparisonStart = app.indexOf("await ensureDashboardComparisonIndex(", metadataTrendIndex);
   const stateCommitIndex = app.indexOf("state.analytics = analytics", metadataTrendIndex);
   const detailsScheduleIndex = app.indexOf("scheduleAnalyticsDetails(analytics, revision", stateCommitIndex);
-  assert.ok(metadataTrendIndex >= 0 && metadataTrendIndex < stateCommitIndex && stateCommitIndex < detailsScheduleIndex);
-  assert.match(app, /analytics\.totals = buildSnapshotTotalSeries\(metadata, \{ snapshotsAscending: true \}\)/);
-  assert.doesNotMatch(app, /analytics\.totals = historyFiltersActive \? \[\] : buildSnapshotTotalSeries\(metadata/);
-  assert.match(summary, /drawFinalTotalsTrend\(\$\("#totalChart"\), analytics\.totals \|\| \[\]\)/);
+  assert.ok(metadataTrendIndex >= 0 && metadataTrendIndex < comparisonStart && comparisonStart < stateCommitIndex && stateCommitIndex < detailsScheduleIndex);
+  assert.match(app, /const totals = buildSnapshotTotalSeries\(metadata, \{ snapshotsAscending: true \}\)/);
+  assert.match(summary, /drawFinalTotalsTrend\(\$\("#totalChart"\), analytics\.totals \|\| \[\], analytics\.snapshotDates\)/);
   assert.match(analytics, /export function buildSnapshotTotalSeries\(/);
 });
 
@@ -3395,7 +3396,7 @@ test("portable archive import validates its header and streams events into remov
   assert.match(app, /profileUrl\.searchParams\.set\("db", profileName\)[\s\S]*?location\.assign\(profileUrl\.href\)/);
   assert.match(database, /PROFILE_DB_NAME_PATTERN/);
   assert.match(app, /getDirectoryArchiveFile\(state\.dataDirectoryHandle\)/);
-  assert.match(app, /await importPortableArchiveFile\(file\)/);
+  assert.match(app, /await importPortableArchiveFile\(file, \{ preserveActiveSnapshot: true, reportProgress: !skipUnchanged \}\)/);
   const archiveImport = app.slice(app.indexOf("async function importPortableArchiveFile("), app.indexOf("\nasync function ", app.indexOf("async function importPortableArchiveFile(")));
   assert.doesNotMatch(archiveImport, /JSON\.parse\(await file\.text\(\)\)/);
   assert.match(importer, /export async function\* readPortableArchiveEvents/);
@@ -3885,7 +3886,7 @@ test("Dashboard and details reuse freshly loaded comparison baselines for histor
   assert.match(app, /resolveIdentityChunk: previousIndex\.snapshotId/);
   assert.match(app, /backfillStats\.restoredFieldCount \+= restored\.restoredFieldCount/);
   assert.match(app, /historyMetadata\.length <= 32 && historyDeviceCount <= 50_000 \? new Map\(\) : null/);
-  assert.match(app, /devices,\s*historicalIdentityLookupCache,/);
+  assert.match(app, /buildFinalAnalyticsIdentityIndex\(id, signature, FINAL_ANALYTICS_INDEX_SCHEMA_VERSION, devices, historicalIdentityLookupCache\)/);
   assert.match(app, /Подготовка индекса сравнения/);
   assert.match(app, /historyBackfill = \{\s*restoredFields: previousIndex\.restoredFieldCount/);
   assert.doesNotMatch(app, /packAlternateMacsInPlace\(previous\.devices\)/);

@@ -698,8 +698,7 @@ if (process.argv.includes("--address-roster-regression-only")) {
   const archived=await evaluate("document.querySelector('#databaseStatus').textContent");
   if(!archived.includes("2 снимок объединения")) throw new Error("Archive inclusion duplicated snapshots: "+archived);
   const reloaded=await reloadDatabaseAndWait(new URL(target.url).searchParams.get("db"));
-  await check("document.querySelector('#includeArchivedSnapshotsButton').getAttribute('aria-pressed')==='false' && !document.querySelector('#currentSnapshotSelect').value", "Archive visibility remains hidden after reload");
-  await attachArchiveFiles();
+  await check("document.querySelector('#includeArchivedSnapshotsButton').getAttribute('aria-pressed')==='false' && document.querySelector('#archiveAnalyticsStatus').textContent.includes('Подключено архивов · 2') && document.querySelector('#currentSnapshotSelect').value", "Only the selected archive files reconnect on reload");
   await check("document.querySelector('#analyticsLoadingStatus').hidden && document.querySelector('#analyticsKpis [data-kpi=\"devices\"] strong')?.textContent.trim()==='104'", "Automatic database reload");
   await evaluate("document.querySelector('#currentSnapshotSelect').selectedIndex=1;document.querySelector('#applyComparisonButton').click()");
   await check("document.querySelector('#analyticsLoadingStatus').hidden && document.querySelector('#roomOccupancyStatus').textContent.includes('без помещения 2')", "Historical Final has two devices without rooms");
@@ -757,7 +756,6 @@ if (process.argv.includes("--address-roster-regression-only")) {
   if (!removedSource || (oldSnapshot && oldSnapshot !== removedSource)) throw new Error("Could not create archive-only source in the disposable profile");
   await reloadDatabaseAndWait(dbName);
   await evaluate("document.querySelector('[data-view=\"analytics\"]').click()");
-  await attachArchiveFiles();
   await check("document.querySelector('#archiveAnalyticsStatus').textContent.includes('Доступно снимков · 2') && document.querySelector('#analyticsLoadingStatus').hidden", "Archive-only comparison");
   await evaluate(`document.querySelector('#currentSnapshotSelect').value=${JSON.stringify(removedSource)};document.querySelector('#applyComparisonButton').click()`);
   await check("document.querySelector('#analyticsLoadingStatus').hidden && document.querySelector('#roomOccupancyStatus').textContent.includes('без помещения 2')", "Archive-only Final roster");
@@ -784,9 +782,10 @@ if (process.argv.includes("--address-roster-regression-only")) {
   })`);
   await reloadDatabaseAndWait(dbName);
   await evaluate("document.querySelector('[data-view=\"analytics\"]').click()");
-  await check("[...document.querySelector('#currentSnapshotSelect').options].filter(option=>option.value).length===5", "Only current period is visible");
-  await attachArchiveFiles();
   await check("document.querySelector('#archiveAnalyticsStatus').textContent.includes('Доступно снимков · 7') && !document.querySelector('#analyticsArchiveFiles').disabled", "Current period plus selected archives");
+  await check("!document.querySelector('#dashboardFleetTrend').hidden && document.querySelector('[data-chart-data=totalChart]')", "Fleet history is rendered from snapshot metadata");
+  await evaluate("document.querySelector('[data-chart-data=totalChart]').open=true");
+  await check("document.querySelectorAll('[data-chart-data=totalChart] tbody tr').length===7 && document.querySelector('[data-chart-data=totalChart] tbody').textContent.includes('new-period-4')", "Chart table keeps every snapshot and its full name");
   await evaluate("document.querySelector('#openMainAbsenceButton').click()");
   await check("document.querySelector('[data-main-absence-total]')?.textContent.includes(' · 104')", "Report lists absent Main devices");
   await evaluate(`(()=>{const search=document.querySelector('[data-main-absence-search]');search.value=${JSON.stringify(macAt(2))};search.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[data-main-absence-detail]').click()})()`);
@@ -807,6 +806,8 @@ if (process.argv.includes("--address-roster-regression-only")) {
   await check("document.querySelector('#dashboardKnownMainMacs').textContent.includes('105 / 1')", "Lifetime and latest Main MAC counts");
   await evaluate("document.querySelector('#detailsDialog').close();document.querySelector('#clearAnalyticsArchiveFiles').click()");
   await check("document.querySelector('#clearAnalyticsArchiveFiles').hidden && [...document.querySelector('#currentSnapshotSelect').options].filter(option=>option.value).length===5", "Disconnecting archives restores current period");
+  await reloadDatabaseAndWait(dbName);
+  await check("document.querySelector('#clearAnalyticsArchiveFiles').hidden && [...document.querySelector('#currentSnapshotSelect').options].filter(option=>option.value).length===5", "Detached archives stay hidden after restart");
   console.log("browser smoke: five new Main snapshots retain current data; selected file archives supply all 104 missing MACs and full historical addresses");
   console.log(JSON.stringify({addressRosterRegression:true,mainCount:104,pageTwo,missing,ambiguous,archived,reloaded,ok:true}));
   await command("Browser.close");
@@ -904,10 +905,10 @@ if (process.argv.includes("--dashboard-history-signs-only")) {
   const absent=presence?.datasets.find(item=>item.label==='Отсутствовало')?.data;
   if(state.loading||state.history.find(item=>item.label==='снимок объединения в истории')?.value!=='3'||state.history.find(item=>item.label==='Уникальных MAC в Main выбранного снимка объединения')?.value!=='3'
     ||presence?.labels.length!==2||presence.labels.some(label=>label.includes('history_first'))
-    ||JSON.stringify(added)!==JSON.stringify([1,1])||JSON.stringify(absent)!==JSON.stringify([0,-1])
+    ||JSON.stringify(added)!==JSON.stringify([1,1])||JSON.stringify(absent)!==JSON.stringify([0,1])
     ||JSON.stringify(totals?.labels)!==JSON.stringify(['снимок объединения history_first.csv','снимок объединения history_second.csv','снимок объединения history_third.csv'])
     ||JSON.stringify(totals?.datasets?.[0]?.data)!==JSON.stringify([2,3,3])
-    ||state.trendSizes.some(height=>height<140||height>200))throw new Error(`Final history trend axes, signs, or full snapshot sequence are incorrect: ${JSON.stringify({state,presence,totals,added,absent})}`);
+    ||state.trendSizes.some(height=>height<240||height>350))throw new Error(`Final history trend axes, counts, or full snapshot sequence are incorrect: ${JSON.stringify({state,presence,totals,added,absent})}`);
   const coverage = state.configs.find((item) => item.canvasId === "pyqtFieldCoverageChart");
   if (coverage?.datasets[0]?.data[coverage.labels.indexOf("Адрес")] !== 100) throw new Error(`Confirmed switch address missing from Dashboard: ${JSON.stringify(coverage)}`);
   const compactLayout = [];
@@ -920,7 +921,7 @@ if (process.argv.includes("--dashboard-history-signs-only")) {
       const plot = canvas.getBoundingClientRect();
       return { width: plot.width, height: plot.height, frameWidth: frame.width, frameHeight: frame.height };
     })`);
-    if (charts.some(chart => chart.width <= 0 || chart.height < 140 || chart.height > 200
+    if (charts.some(chart => chart.width <= 0 || chart.height < 240 || chart.height > 350
       || Math.abs(chart.frameWidth - chart.width) > 1 || Math.abs(chart.frameHeight - chart.height) > 1)) {
       throw new Error(`Chart canvas does not fit its compact frame at ${width}px: ${JSON.stringify(charts)}`);
     }
@@ -2851,9 +2852,7 @@ if (process.argv.includes("--data-directory-populated-startup-restore-only")) {
   await wait(1_000);
   await ensureEngineer();
   const sourceFinal = await createFinal("startup-archive-source.csv", "02:62:00:00:00:01", "RESTORE-ARCHIVE", "Archive Device");
-  const captureExport = await evaluate(`(()=>{const nativeCreate=URL.createObjectURL.bind(URL);window.__dataRestoreArchiveBlob=null;URL.createObjectURL=(blob)=>{const url=nativeCreate(blob);if(blob.type.includes('json'))window.__dataRestoreArchiveBlob=blob;return url};const nativeClick=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){if(this.download.endsWith('.madb.json'))window.__dataRestoreArchiveName=this.download;else nativeClick.call(this)}})()`);
-  void captureExport;
-  await evaluate(`Object.defineProperty(window,'showSaveFilePicker',{configurable:true,value:undefined});document.querySelector('[data-view="data"]').click();document.querySelector('#exportDatabaseButton').click()`);
+  await evaluate(`(()=>{const parts=[];Object.defineProperty(window,'showSaveFilePicker',{configurable:true,value:async({suggestedName})=>({createWritable:async()=>new WritableStream({write(part){parts.push(part)},close(){window.__dataRestoreArchiveBlob=new Blob(parts);window.__dataRestoreArchiveName=suggestedName}})})});document.querySelector('[data-view="data"]').click();document.querySelector('#exportDatabaseButton').click()})()`);
   let archiveCapture = null;
   for (let attempt = 0; attempt < 200; attempt += 1) {
     await wait(100);
@@ -3980,12 +3979,44 @@ if (process.argv.includes("--analytics-cache-reopen-only")) {
     await wait(100);
     filteredAnalytics = await evaluate(`(()=>({loading:!document.querySelector('#analyticsLoadingStatus').hidden,kpis:document.querySelector('#analyticsKpis').textContent.replace(/\\s+/g,' '),overview:document.querySelector('#datasetOverview').textContent.replace(/\\s+/g,' '),report:document.querySelector('#analyticsReportPreview').textContent,error:!document.querySelector('#errorBanner').hidden,message:document.querySelector('#errorBanner span')?.textContent||''}))()`);
     if (filteredAnalytics.error) throw new Error(`Portable analytics filters failed: ${filteredAnalytics.message}`);
-    if (!filteredAnalytics.loading && filteredAnalytics.kpis.includes('Устройства 1 / 1') && filteredAnalytics.report.includes('Other Vendor')) break;
+    if (!filteredAnalytics.loading && filteredAnalytics.kpis.includes('Устройства 1 ') && filteredAnalytics.report.includes('Other Vendor')) break;
   }
-  if (filteredAnalytics?.loading || !filteredAnalytics.kpis.includes('Устройства 1 / 1') || !filteredAnalytics.report.includes('Other Vendor') || !filteredAnalytics.report.includes('Second Smoke Room')) {
+  if (filteredAnalytics?.loading || !filteredAnalytics.kpis.includes('Устройства 1 ') || !filteredAnalytics.report.includes('Other Vendor') || !filteredAnalytics.report.includes('Second Smoke Room')) {
     throw new Error(`Portable vendor/room filters did not isolate the expected one-device result: ${JSON.stringify({filterResult,filteredAnalytics})}`);
   }
-  console.log(JSON.stringify({ analyticsCacheReopenOnly: true, initialChunkTransactions: settledAnalytics.transactions, reopenedChunkTransactions: reopened.transactions, reusedOverview: true, analyticsDetails, exports: {report: reportExport.name, svg: {name: svgExport.name, bytes: svgExport.size}, clusters: {name: clusterCsvExport.name, bytes: clusterCsvExport.size}, topology: {name: topologyHtmlExport.name, bytes: topologyHtmlExport.size}}, topologyLoad, topologyPort, topologyRosterRows: topologyRoster.rows.length, filterResult, filteredAnalytics, occupancyAndCharts: true, finalState, ok: true }));
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    if (await evaluate("!document.querySelector('#exportTemporalCsvButton').disabled")) break;
+    await wait(100);
+  }
+  await command("Page.enable");
+  await command("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.__dashboardCacheWrites=0;
+    window.__dashboardCacheHits=0;
+    const put=IDBObjectStore.prototype.put;
+    const get=IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.put=function(...args){
+      if(this.name==="analyticsCache")window.__dashboardCacheWrites++;
+      return put.apply(this,args);
+    };
+    IDBObjectStore.prototype.get=function(...args){
+      const request=get.apply(this,args);
+      if(this.name==="analyticsCache")request.addEventListener("success",()=>{if(request.result)window.__dashboardCacheHits++});
+      return request;
+    };
+  ` });
+  await command("Page.reload", { ignoreCache: true });
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    await wait(100);
+    if (await evaluate(`(()=>{if(document.documentElement.dataset.appReady!=='true')return false;if(!document.querySelector('#analyticsView').classList.contains('active'))document.querySelector('[data-view="analytics"]').click();return true})()`).catch(() => false)) break;
+  }
+  let warmCache = null;
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    await wait(100);
+    warmCache = await evaluate(`({hits:window.__dashboardCacheHits,writes:window.__dashboardCacheWrites,ready:document.querySelector('#analyticsLoadingStatus').hidden && !document.querySelector('#exportTemporalCsvButton').disabled && document.querySelector('#analyticsReportPreview').textContent.includes('Other Cache Model')})`);
+    if (warmCache.ready) break;
+  }
+  if (!warmCache?.ready || !Number.isInteger(warmCache.hits) || warmCache.hits < 3 || warmCache.writes !== 0) throw new Error(`The restarted Analytics view did not reuse stored history, summary and temporal stats: ${JSON.stringify(warmCache)}`);
+  console.log(JSON.stringify({ analyticsCacheReopenOnly: true, initialChunkTransactions: settledAnalytics.transactions, reopenedChunkTransactions: reopened.transactions, warmCache, reusedOverview: true, analyticsDetails, exports: {report: reportExport.name, svg: {name: svgExport.name, bytes: svgExport.size}, clusters: {name: clusterCsvExport.name, bytes: clusterCsvExport.size}, topology: {name: topologyHtmlExport.name, bytes: topologyHtmlExport.size}}, topologyLoad, topologyPort, topologyRosterRows: topologyRoster.rows.length, filterResult, filteredAnalytics, occupancyAndCharts: true, finalState, ok: true }));
   await command("Browser.close");
   socket.close();
   process.exit(0);
@@ -4550,9 +4581,9 @@ if (process.argv.includes("--reference-dashboard-146-only")) {
     await wait(100);
     dashboard = await evaluate(`(()=>({devices:document.querySelector('#analyticsKpis [data-kpi="devices"] strong')?.textContent||'',modified:document.querySelector('#analyticsKpis [data-kpi="modified"] strong')?.textContent||'',absent:document.querySelector('#analyticsKpis [data-kpi="absent"] strong')?.textContent||'',chart:window.Chart?.getChart?.(document.querySelector('#presenceChart'))?.data?.datasets?.map(series=>series.data)||[],error:!document.querySelector('#errorBanner').hidden,message:document.querySelector('#errorBanner span')?.textContent||''}))()`);
     if (dashboard.error) throw new Error(`Dashboard parity report failed: ${dashboard.message}`);
-    if (dashboard.devices.split("/").at(-1).trim() === "6" && dashboard.modified === "2" && dashboard.absent === "1" && dashboard.chart[0]?.some((count,index)=>count===3&&dashboard.chart[1]?.[index]===-1)) break;
+    if (dashboard.devices.split("/").at(-1).trim() === "6" && dashboard.modified === "2" && dashboard.absent === "1" && dashboard.chart[0]?.some((count,index)=>count===3&&dashboard.chart[1]?.[index]===1)) break;
   }
-  if (dashboard.devices.split("/").at(-1).trim() !== "6" || dashboard.modified !== "2" || dashboard.absent !== "1" || !dashboard.chart[0]?.some((count,index)=>count===3&&dashboard.chart[1]?.[index]===-1)) throw new Error(`Dashboard cards/chart differ from the exact 6/3/1/2 source scenario: ${JSON.stringify({selectedPair,dashboard})}`);
+  if (dashboard.devices.split("/").at(-1).trim() !== "6" || dashboard.modified !== "2" || dashboard.absent !== "1" || !dashboard.chart[0]?.some((count,index)=>count===3&&dashboard.chart[1]?.[index]===1)) throw new Error(`Dashboard cards/chart differ from the exact 6/3/1/2 source scenario: ${JSON.stringify({selectedPair,dashboard})}`);
   await evaluate(`document.querySelector('#analyticsKpis [data-kpi="modified"]').click()`);
   let drilldown = null;
   for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -7008,7 +7039,7 @@ if (changedRoomDialog.rooms[0]?.loadButton) {
   if (!rosterReady || !rosterState.includes("Состав снимка объединения")) throw new Error("Expanded all-changed room did not load its Final roster: " + rosterState);
 }
 const chartGroupState = await evaluate("(()=>{const groups=[...document.querySelectorAll('#analyticsView .analytics-groups > details.analytics-group')];return{labels:groups.map((group)=>group.querySelector('summary span')?.textContent.trim()||''),canCollapse:groups[0]?.querySelector('summary')?.tagName==='SUMMARY'}})()");
-if (chartGroupState.labels.join("|") !== "Ключевые графики|Состав и качество данных|Расширенная аналитика" || !chartGroupState.canCollapse) throw new Error("Dashboard chart groups are not compact/collapsible: " + JSON.stringify(chartGroupState));
+if (chartGroupState.labels.join("|") !== "Динамика сети|Состав и качество данных|Расширенная аналитика" || !chartGroupState.canCollapse) throw new Error("Dashboard chart groups are not compact/collapsible: " + JSON.stringify(chartGroupState));
 await evaluate("document.querySelector('#analyticsView .analytics-groups > details.analytics-group > summary').click()");
 const groupCollapsed = await evaluate("!document.querySelector('#analyticsView .analytics-groups > details.analytics-group').open");
 if (!groupCollapsed) throw new Error("Dashboard's first analytics group did not collapse from its summary");

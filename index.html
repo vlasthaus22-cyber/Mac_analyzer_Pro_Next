@@ -211,20 +211,20 @@
         <p id="dashboardKnownMainMacs" class="panel" role="status" aria-live="polite">Устройства · все известные MAC / последний Main</p>
         <p id="analyticsHistoryFallback" class="notice" hidden aria-live="polite"></p>
         <p id="analyticsLoadingStatus" class="muted" aria-live="polite" hidden>Основные показатели готовы. Расчёт графиков и расширенных отчётов продолжается.</p>
+        <article class="panel dashboard-fleet-trend" id="dashboardFleetTrend" hidden><div class="section-heading"><h3>Общее число устройств</h3><button id="openFleetHistoryButton" class="button secondary" type="button">Динамика и состав снимков</button></div><div class="chart-frame"><canvas id="totalChart" role="img" aria-label="Общее число устройств"></canvas></div><p class="chart-state muted" data-chart-state="totalChart" role="status" hidden></p></article>
         <div class="analytics-groups">
         <details class="analytics-group" open>
-          <summary><span>Ключевые графики</span><small>Сравнение выбранного статуса и динамика устройств</small></summary>
-        <details class="analytics-chart-details" open><summary>Графики Dashboard</summary><div class="analytics-grid dashboard-status-charts" aria-label="Графики Dashboard">
+          <summary><span>Динамика сети</span><small>Добавления, отсутствия и изменения по неделям</small></summary>
+        <div class="analytics-grid analytics-trends">
+          <article class="panel"><h3>Добавленные и отсутствующие устройства</h3><div class="chart-frame"><canvas id="presenceChart" role="img" aria-label="Добавленные и отсутствующие устройства"></canvas></div><p class="chart-state muted" data-chart-state="presenceChart" role="status" hidden></p></article>
+          <article class="panel"><h3>Динамика изменения MAC-адресов по неделям</h3><div class="chart-frame"><canvas id="weeklyChart" role="img" aria-label="Динамика изменения MAC-адресов по неделям"></canvas></div><p class="chart-state muted" data-chart-state="weeklyChart" role="status" hidden></p></article>
+        </div>
+        <details class="analytics-chart-details" open><summary>Графики выбранного статуса</summary><div class="analytics-grid dashboard-status-charts" aria-label="Графики Dashboard">
           <article class="panel" data-dashboard-widget="chart:totals"><h3>Динамика общего числа устройств</h3><div class="chart-frame"><canvas id="dashboardStatusTotalsChart" role="img" aria-label="Динамика общего числа устройств"></canvas></div><p class="chart-state muted" data-chart-state="dashboardStatusTotalsChart" role="status" hidden></p></article>
           <article class="panel" data-dashboard-widget="chart:vendors"><h3>Топ производителей выбранного статуса</h3><p id="dashboardStatusVendorScope" class="muted"></p><div class="chart-frame"><canvas id="dashboardStatusVendorsChart" role="img" aria-label="Топ производителей выбранного статуса"></canvas></div><p class="chart-state muted" data-chart-state="dashboardStatusVendorsChart" role="status" hidden></p></article>
           <article class="panel" data-dashboard-widget="chart:fields"><h3>Изменения по полям</h3><div class="chart-frame"><canvas id="dashboardStatusFieldsChart" role="img" aria-label="Изменения по полям"></canvas></div><p class="chart-state muted" data-chart-state="dashboardStatusFieldsChart" role="status" hidden></p></article>
           <article class="panel" data-dashboard-widget="chart:absent-vendors"><h3>Отсутствующие устройства по производителям</h3><div class="chart-frame"><canvas id="dashboardStatusAbsentChart" role="img" aria-label="Отсутствующие устройства по производителям"></canvas></div><p class="chart-state muted" data-chart-state="dashboardStatusAbsentChart" role="status" hidden></p></article>
         </div></details>
-        <div class="analytics-grid analytics-trends">
-          <article class="panel"><h3>Динамика изменения MAC-адресов по неделям</h3><div class="chart-frame"><canvas id="weeklyChart" role="img" aria-label="Динамика изменения MAC-адресов по неделям"></canvas></div><p class="chart-state muted" data-chart-state="weeklyChart" role="status" hidden></p></article>
-          <article class="panel"><h3>Добавленные и отсутствующие устройства</h3><div class="chart-frame"><canvas id="presenceChart" role="img" aria-label="Добавленные и отсутствующие устройства"></canvas></div><p class="chart-state muted" data-chart-state="presenceChart" role="status" hidden></p></article>
-          <article class="panel"><h3>Общее число устройств</h3><button id="openFleetHistoryButton" class="button secondary" type="button">Динамика и состав снимков</button><div class="chart-frame"><canvas id="totalChart" role="img" aria-label="Общее число устройств"></canvas></div><p class="chart-state muted" data-chart-state="totalChart" role="status" hidden></p></article>
-        </div>
         <details class="analytics-chart-details"><summary>Таблицы изменений MAC и снимок объединения</summary><div class="analytics-grid">
           <article class="panel wide" data-dashboard-widget="chart:presence-churn"><h3>Переходы присутствия MAC</h3><div class="action-row"><button id="openChurnButton" class="button secondary" type="button">Появления и исчезновения</button></div><div id="churnRanking" hidden></div></article>
           <article id="dashboardStatusRoster" class="panel wide"></article>

@@ -190,13 +190,20 @@ body.is-resizing-column, body.is-resizing-column * { cursor: col-resize !importa
 .bar-track { height: 8px; overflow: hidden; border-radius: 8px; background: var(--surface-muted, #e7edf4); }
 .bar-fill { height: 100%; border-radius: inherit; background: var(--accent, #128178); }
 .local-cluster-row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--border); }
-.chart-frame { position: relative; min-width: 0; height: 172px; }
+.chart-frame { position: relative; min-width: 0; height: var(--chart-height, 280px); margin-block: 12px 0; }
 .chart-frame:has(> canvas[hidden]) { display: none; }
 .chart-frame > canvas { display: block; }
-.analytics-trends { grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); }
+.analytics-trends, .dashboard-status-charts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); }
+.dashboard-fleet-trend { margin-block: 0 16px; }
+.dashboard-fleet-trend .chart-frame { --chart-height: clamp(240px, 30vw, 350px); }
+.dashboard-fleet-trend .section-heading { flex-wrap: wrap; }
+.chart-data { margin-top: 12px; padding-top: 9px; border-top: 1px solid var(--border); }
+.chart-data > summary { cursor: pointer; color: var(--primary-dark); font-size: 13px; font-weight: 650; }
+.chart-data .table-scroll { margin-top: 10px; max-height: 340px; }
+.chart-data tbody th { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.chart-data-pages { align-items: center; }
 .analytics-chart-details { margin: 0 12px 12px; }
 .analytics-chart-details > summary { cursor: pointer; padding: 8px 0; color: var(--primary-dark); }
-.dashboard-status-charts .chart-frame { height: 194px; }
 .report-scope-settings { margin: 8px 0; }
 .data-section { scroll-margin-top: 16px; margin-block: 18px; }
 .data-section-links { margin-block: 8px 16px; }

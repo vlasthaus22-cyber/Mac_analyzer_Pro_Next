@@ -391,7 +391,7 @@ test("weekly chart uses reference date ranges, including weeks that cross a year
   }
 });
 
-test("Final presence and device-count charts use the reference line series and total summary", () => {
+test("Final trends show positive presence counts and calendar ticks with complete snapshot names", () => {
   const previousChart = globalThis.Chart;
   const previousDocument = globalThis.document;
   const previousGetComputedStyle = globalThis.getComputedStyle;
@@ -420,12 +420,14 @@ test("Final presence and device-count charts use the reference line series and t
     assert.equal(drawFinalChangeTrend(presenceCanvas, [
       { label: "Final 1", added: 0, absent: 0 },
       { label: "Final 2", added: 3, absent: 2 },
-    ]), true);
+    ], ["2026-10-15T12:00:00Z", "2026-10-16T12:00:00Z"]), true);
     assert.equal(presenceCanvas.title, "");
-    assert.equal(rendered[0].config.type, "line");
+    assert.equal(rendered[0].config.type, "bar");
     assert.deepEqual(rendered[0].config.data.labels, ["Final 1", "Final 2"]);
     assert.deepEqual(rendered[0].config.data.datasets.map((dataset) => dataset.label), ["Добавлено", "Отсутствовало"]);
-    assert.deepEqual(rendered[0].config.data.datasets.map((dataset) => dataset.data), [[0, 3], [0, -2]]);
+    assert.deepEqual(rendered[0].config.data.datasets.map((dataset) => dataset.data), [[0, 3], [0, 2]]);
+    assert.equal(rendered[0].config.options.scales.x.ticks.callback(1), "16.10.26");
+    assert.equal(rendered[0].config.options.plugins.tooltip.callbacks.afterTitle([{ dataIndex: 1 }]), "16.10.2026");
     assert.deepEqual(rendered[0].config.data.datasets.map((dataset) => dataset.borderColor), ["#43b7c3", "#ff8b92"]);
     assert.equal(rendered[0].config.options.scales.x.ticks.color, "#a9b9bd");
     assert.equal(rendered[0].config.options.scales.y.grid.color, "#34464b");
