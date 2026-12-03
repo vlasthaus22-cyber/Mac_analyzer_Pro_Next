@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { build, chartsSvg, clustersCsv, collectAnalyticsBuckets, collectClusterBuckets, collectTopologyBuckets, applyAnalyticsAggregateView, createCollector, pyqtFieldCoverageChartItems, pyqtRoomDistributionChartItems, pyqtVendorShareChartItems, pyqtVendorTopChartItems, renderClusters, renderStatistics, renderTopology, topologyDocument, writeClustersCsv, writeTopologyHtml } from "../src/core/analytics-detail.js";
+import { analyticsDistinctValueItems, build, chartsSvg, clustersCsv, collectAnalyticsBuckets, collectClusterBuckets, collectTopologyBuckets, applyAnalyticsAggregateView, createCollector, pyqtFieldCoverageChartItems, pyqtRoomDistributionChartItems, pyqtVendorShareChartItems, pyqtVendorTopChartItems, renderClusters, renderStatistics, renderTopology, topologyDocument, writeClustersCsv, writeTopologyHtml } from "../src/core/analytics-detail.js";
 
 test("PyQt field coverage chart uses full Final counts for the seven reference fields", () => {
   const rows = pyqtFieldCoverageChartItems({ summary: {
@@ -220,6 +220,26 @@ test("analytics ranking buckets preserve exact unique totals and displayed top r
   assert.match(dataset.reportText, /Производитель: 2 уникальных/);
 });
 
+test("unique values count full normalized categories independently from filled device rows", () => {
+  const devices = [
+    { mac: "02:A3:00:00:00:01", manufacturer: "Huawei", model: "T50", switchIp: "10.0.0.1", ip: "192.0.2.1", address: "Site One", room: "101" },
+    { mac: "02:A3:00:00:00:02", manufacturer: "HUAWEI", model: " t50 ", switchIp: "10.0.0.1", address: "site one", room: "101" },
+    { mac: "02:A3:00:00:00:03", manufacturer: "Huawei", model: "T500", switchIp: "10.0.0.2", ip: "192.0.2.2", address: "Site Two", room: "101" },
+  ];
+  const collector = createCollector({ includeRankings: false });
+  collector.accept(devices);
+  const dataset = collector.finish();
+  const buckets = collectAnalyticsBuckets(devices);
+  applyAnalyticsAggregateView(dataset, {
+    tops: buckets, counts: Object.fromEntries(Object.entries(buckets).map(([field, rows]) => [field, rows.length])),
+  });
+  assert.equal(dataset.summary.knownVendors, 3);
+  assert.equal(dataset.summary.withModel, 3);
+  assert.equal(buckets.model.find(({ value }) => value === "t50").count, 2);
+  assert.deepEqual(Object.fromEntries(analyticsDistinctValueItems(dataset).map(({ key, value }) => [key, value])),
+    { mac: 3, ip: 2, switch: 2, address: 2, room: 2, vendor: 1, model: 2, smartroom: 0 });
+});
+
 test("unique room analytics keeps exact ID and room-name union without storing IDs in a second Set", () => {
   const input = [
     { smartroomId: "Room A", room: "Room A" },
@@ -285,7 +305,7 @@ test("model analytics excludes unknown placeholders from unique counts, rankings
   const modelBuckets = collectAnalyticsBuckets(devices).model;
   assert.equal(payload.summary.uniqueModels, 1);
   assert.equal(payload.summary.withModel, 1);
-  assert.deepEqual(modelBuckets.map(({ value }) => value), ["Room Kit"]);
+  assert.deepEqual(modelBuckets.map(({ data }) => data.label), ["Room Kit"]);
 });
 
 test("analytics uses shared empty markers for vendor, model, room, IP, address, and port coverage", () => {

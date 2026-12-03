@@ -194,9 +194,61 @@ body.is-resizing-column, body.is-resizing-column * { cursor: col-resize !importa
 .chart-frame:has(> canvas[hidden]) { display: none; }
 .chart-frame > canvas { display: block; }
 .analytics-trends, .dashboard-status-charts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); }
-.dashboard-fleet-trend { margin-block: 0 16px; }
-.dashboard-fleet-trend .chart-frame { --chart-height: clamp(240px, 30vw, 350px); }
+.dashboard-overview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, .7fr);
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.dashboard-overview > .panel { min-width: 0; margin: 0; }
+.dashboard-fleet-trend .chart-frame { --chart-height: clamp(155px, 15vw, 180px); }
 .dashboard-fleet-trend .section-heading { flex-wrap: wrap; }
+.dashboard-distinct-panel > p { margin: 4px 0 12px; }
+.dashboard-distinct-values {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(102px, 1fr));
+  gap: 10px 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.dashboard-distinct-values li {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.dashboard-distinct-values span { color: var(--muted); font-size: 12px; }
+.dashboard-distinct-values strong { font-size: 21px; font-variant-numeric: tabular-nums; }
+#analyticsView .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(106px, 1fr)); gap: 8px; margin-bottom: 10px; }
+#analyticsView .kpi { min-height: 65px; padding: 9px 10px; box-shadow: none; }
+#analyticsView .kpi strong { font-size: 22px; }
+#analyticsView .analytics-groups .chart-frame { --chart-height: 218px; }
+#analyticsView .analytics-group > summary { padding-block: 9px; }
+#analyticsView .view-heading { margin-bottom: 12px; }
+#analyticsView .dashboard-selection-toolbar,
+#analyticsView .dashboard-filter-toolbar { padding: 8px; margin-bottom: 8px; align-items: end; gap: 8px; }
+#dashboardSnapshotSelectionControls:not([hidden]), #dashboardPeriodSelectionControls:not([hidden]) { display: contents; }
+#dashboardSnapshotSelectionControls[hidden], #dashboardPeriodSelectionControls[hidden] { display: none; }
+#analyticsView .dashboard-selection-toolbar label,
+#analyticsView .dashboard-filter-toolbar label { min-width: 0; flex: 1 1 138px; }
+#analyticsView .dashboard-selection-toolbar select,
+#analyticsView .dashboard-filter-toolbar input,
+#analyticsView .dashboard-filter-toolbar select { width: 100%; }
+#analyticsView .dashboard-command-row { gap: 8px 14px; margin-block: 8px; }
+#analyticsView .new-badge { background: transparent; color: var(--muted); }
+#dashboardKnownMainMacs, #archiveAnalyticsStatus { margin: 0; font-size: 13px; }
+#archiveAnalyticsStatus:not(:empty) { margin-bottom: 8px; }
+#archiveAnalyticsStatus:empty { display: none; }
+.dashboard-archive-controls summary { color: var(--primary-dark); cursor: pointer; font-weight: 650; }
+.dashboard-archive-controls .action-row { margin-block: 6px 0; }
+#modelRanking { max-height: 240px; overflow: auto; }
+.main-absence-toolbar input, .main-absence-toolbar select { max-width: 210px; }
+.main-absence-toolbar input[type="number"] { width: 110px; }
+@media (max-width: 950px) {
+  .dashboard-overview { grid-template-columns: minmax(0, 1fr); }
+}
 .chart-data { margin-top: 12px; padding-top: 9px; border-top: 1px solid var(--border); }
 .chart-data > summary { cursor: pointer; color: var(--primary-dark); font-size: 13px; font-weight: 650; }
 .chart-data .table-scroll { margin-top: 10px; max-height: 340px; }

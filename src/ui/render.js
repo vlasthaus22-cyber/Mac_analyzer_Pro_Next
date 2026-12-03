@@ -344,7 +344,7 @@ export function dashboardAggregateDialogContent(items = [], { field, offset = 0,
   const page = remotePage ? rows.slice(0, pageSize) : rows.slice(start, start + pageSize);
   const total = remotePage ? pagedTotal : rows.length;
   const end = start + page.length;
-  const body = page.map((item) => `<tr><td><button class="link-button" type="button" data-dashboard-aggregate-filter="${escapeHtml(field)}" data-dashboard-aggregate-value="${escapeHtml(item.label)}">${escapeHtml(item.label || "Не указано")}</button></td><td>${Number(item.value ?? item.count ?? 0).toLocaleString("ru-RU")}</td></tr>`).join("");
+  const body = page.map((item) => `<tr><td><button class="link-button" type="button" data-dashboard-aggregate-filter="${escapeHtml(field)}" data-dashboard-aggregate-value="${escapeHtml(item.filterValue ?? item.label)}">${escapeHtml(item.label || "Не указано")}</button></td><td>${Number(item.value ?? item.count ?? 0).toLocaleString("ru-RU")}</td></tr>`).join("");
   const hasPrevious = remotePage ? Boolean(requestedPrevious) : start > 0;
   const hasNext = remotePage ? Boolean(requestedNext) : end < total;
   const pager = hasPrevious || hasNext
@@ -471,7 +471,7 @@ const chartTables = new WeakMap();
 const chartNumber = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const displayChartNumber = (value) => chartNumber.format(value);
 
-function showChartTable(canvas, labels, datasets, dates) {
+function showChartTable(canvas, labels, datasets, dates, plotted = labels.length) {
   const frame = canvas.parentElement;
   const document = canvas.ownerDocument;
   if (!document || !frame?.classList.contains("chart-frame")) return;
@@ -488,6 +488,9 @@ function showChartTable(canvas, labels, datasets, dates) {
     chartTables.set(canvas, details);
   }
   const content = details.lastElementChild;
+  details.firstElementChild.textContent = plotted < labels.length
+    ? `Все значения (${labels.length.toLocaleString("ru-RU")}) · на графике ${plotted}`
+    : "Данные таблицей";
   const pageSize = 50;
   let page = 0;
   const paint = () => {
@@ -547,7 +550,7 @@ export function setChartState(canvas, message = "", error = false) {
   }
 }
 
-export function drawBars(canvas, items, { positive = "#087f5b", negative = "#c92a2a", label = "value", datasetLabel = "Значение", afterLabel, maximum, horizontal = false } = {}) {
+export function drawBars(canvas, items, { positive, negative, label = "value", datasetLabel = "Значение", afterLabel, maximum, horizontal = false, maxBars = Infinity } = {}) {
   if (!canvas) return false;
   if (!Array.isArray(items)) {
     setChartState(canvas, "Ошибка: данные графика имеют неверный формат.", true);
@@ -578,11 +581,15 @@ export function drawBars(canvas, items, { positive = "#087f5b", negative = "#c92
     chartInstances.get(canvas)?.destroy?.();
     ChartConstructor.getChart?.(canvas)?.destroy?.();
     setChartState(canvas);
-    const colors = rows.map(({ value }) => value < 0 ? negative : positive);
     const theme = chartThemeColors();
-    canvas.parentElement?.style?.setProperty("--chart-height", horizontal ? `${Math.max(260, Math.min(640, 52 + rows.length * 38))}px` : "");
+    const plotted = rows.slice(0, maxBars);
+    const colors = plotted.map(({ value }) => value < 0 ? negative || theme.danger : positive || theme.primary);
+    const compact = Boolean(canvas.closest?.("#analyticsView"));
+    const rowHeight = compact ? 25 : 38;
+    const minimumHeight = compact ? 155 : 260;
+    canvas.parentElement?.style?.setProperty("--chart-height", horizontal ? `${Math.max(minimumHeight, Math.min(compact ? 325 : 640, 45 + plotted.length * rowHeight))}px` : "");
     const categories = {
-      ticks: { color: theme.text, maxRotation: 0, autoSkip: true, maxTicksLimit: horizontal ? 12 : 7, callback: horizontal ? wrappedChartTick : compactChartTick },
+      ticks: { color: theme.text, maxRotation: 0, autoSkip: true, maxTicksLimit: horizontal ? 12 : 7, callback: horizontal && !compact ? wrappedChartTick : compactChartTick },
       grid: { display: false },
     };
     const values = {
@@ -594,8 +601,8 @@ export function drawBars(canvas, items, { positive = "#087f5b", negative = "#c92
     const chart = new ChartConstructor(context, {
       type: "bar",
       data: {
-        labels: rows.map((row) => row.label),
-        datasets: [{ label: datasetLabel, data: rows.map((row) => row.value), backgroundColor: colors, borderRadius: 4, maxBarThickness: 26 }],
+        labels: plotted.map((row) => row.label),
+        datasets: [{ label: datasetLabel, data: plotted.map((row) => row.value), backgroundColor: colors, borderRadius: 4, maxBarThickness: 20 }],
       },
       options: {
         responsive: true,
@@ -607,7 +614,7 @@ export function drawBars(canvas, items, { positive = "#087f5b", negative = "#c92
       },
     });
     chartInstances.set(canvas, chart);
-    showChartTable(canvas, chart.data?.labels || rows.map((row) => row.label), [{ label: datasetLabel, data: rows.map((row) => row.value) }]);
+    showChartTable(canvas, rows.map((row) => row.label), [{ label: datasetLabel, data: rows.map((row) => row.value) }], undefined, plotted.length);
     return true;
   } catch (error) {
     chartInstances.get(canvas)?.destroy?.();

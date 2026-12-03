@@ -1813,7 +1813,7 @@ test("analytics dashboard persists engineer-only auto-refresh and skips hidden t
   assert.match(app, /document\.visibilityState === "hidden" \|\| \$\("#analyticsView"\)\.hidden/);
   assert.match(app, /analyticsSettingsButton\.hidden = !engineer/);
   assert.match(settings, /MAX_ANALYTICS_REFRESH_SECONDS = 300/);
-  assert.equal((html.match(/<details class="analytics-group" open>/g) || []).length, 3);
+  assert.equal((html.match(/<details class="analytics-group" name="dashboard-details">/g) || []).length, 3);
   assert.match(html, /<span>Динамика сети<\/span>/);
   assert.match(html, /<span>Состав и качество данных<\/span>/);
   assert.match(html, /<span>Расширенная аналитика<\/span>/);
@@ -2137,9 +2137,9 @@ test("extended selected-Final analytics reuses its loaded payload and falls back
   assert.doesNotMatch(app, /loadCompactFinalForComparison\(currentMetadata/);
   assert.match(app, /renderDashboardFilterOptions\(\[\], builtAnalytics\.dashboardFilterOptions\)/);
   assert.match(app, /await feedAnalyticsDatasetRows\(\{[\s\S]*?devices: datasetSnapshotId \? undefined : analytics\.devices[\s\S]*?visitChunks: \(snapshotId, visit\) => database\.forEachSnapshotChunk\(snapshotId, visit, \{/);
-    assert.match(app, /selected-final-dataset-v14:/);
-  assert.match(app, /database\.loadAnalyticsCache\(datasetCacheKey, historySignature, 14\)/);
-  assert.match(app, /database\.saveAnalyticsCache\(datasetCacheKey, historySignature, \{ snapshotId: datasetCacheSnapshotId, dataset \}, 14, \{[\s\S]*?onProgress/);
+  assert.match(app, /selected-final-dataset-v15:/);
+  assert.match(app, /database\.loadAnalyticsCache\(datasetCacheKey, historySignature, 15\)/);
+  assert.match(app, /database\.saveAnalyticsCache\(datasetCacheKey, historySignature, \{ snapshotId: datasetCacheSnapshotId, dataset \}, 15, \{[\s\S]*?onProgress/);
   assert.match(app, /\.\.\.collectTopologyBuckets\(selectedChunk\)/);
   assert.match(app, /analyticsAggregateRankedPage\(clusterQueryId, "topology-switch", \{ limit: 20 \}\)/);
   assert.match(app, /dataset\.sourceRowCount !== expectedDevices/);
@@ -2171,8 +2171,8 @@ test("topology pages read exact switch, port and room aggregates from IndexedDB"
   assert.match(database, /async analyticsAggregateRankedPage\(/);
   assert.match(database, /async analyticsAggregateValuePage\(/);
   assert.match(detail, /function collectTopologyBuckets\(/);
-  assert.equal((detail.match(/return materializeAnalyticsBuckets\(metrics\)/g) || []).length, 2);
-  assert.match(detail, /function materializeAnalyticsBuckets\(metrics\)\s*\{[\s\S]*?for \(const \[metric, rows\] of metrics\)[\s\S]*?for \(const \[value, count\] of rows\) buckets\.push\(\{ value, count, data: \{ label: value \} \}\)/);
+  assert.equal((detail.match(/return materializeAnalyticsBuckets\(metrics(?:, labels)?\)/g) || []).length, 2);
+  assert.match(detail, /function materializeAnalyticsBuckets\(metrics, labels = new Map\(\)\)[\s\S]*?for \(const \[metric, rows\] of metrics\)[\s\S]*?for \(const \[value, count\] of rows\)/);
   assert.doesNotMatch(detail, /Object\.fromEntries\(\.\.\.metrics|Object\.fromEntries\(\[\.\.\.metrics\]/);
   assert.match(detail, /topology\.pageTotal/);
   assert.match(detail, /data-topology-room-page/);
@@ -2443,7 +2443,7 @@ test("paged comparison details retain only the currently displayed report", () =
     assert.equal((app.match(new RegExp(`${key}: \\(\\) => showDashboardAggregateDialog\\("${key}", analytics\\)\\.catch\\(showError\\)`, "g")) || []).length, 2);
   }
   assert.match(app, /function showDashboardAggregateDialog\(key, analytics\)[\s\S]*?dashboardAggregateDialogContent\(items, \{ field, offset: 0 \}\)/);
-  assert.match(app, /analytics\.dataset\?\.clusters\?\.queryId[\s\S]*?metric: field === "manufacturer" \? "vendor" : "occupancy-room"/);
+  assert.match(app, /analytics\.dataset\?\.clusters\?\.queryId[\s\S]*?metric: field === "manufacturer" \? "known-vendor" : "occupancy-room"/);
   assert.match(app, /async function loadDashboardAggregatePage\(detail, pageIndex\)[\s\S]*?database\.analyticsAggregateRankedPage\(detail\.queryId, detail\.metric/);
   assert.match(app, /detail\.requestId !== requestId \|\| state\.dashboardAggregateDetail !== detail \|\| state\.analytics !== detail\.analytics/);
   assert.match(app, /if \(detail\.queryId\) \{\s*const pageIndex = Math\.floor\([\s\S]*?loadDashboardAggregatePage\(detail, pageIndex\)/);

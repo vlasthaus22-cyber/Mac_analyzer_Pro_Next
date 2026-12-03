@@ -608,6 +608,79 @@ if (process.argv.includes("--smartroom-schema-audit-only")) {
   process.exit(0);
 }
 
+if (process.argv.includes("--absence-filters-compact-dashboard-only")) {
+  const check = async (expression, label) => {
+    for (let attempt = 0; attempt < 300; attempt++) {
+      const result = await evaluate(expression);
+      if (result) return result;
+      const error = await evaluate("!document.querySelector('#errorBanner')?.hidden && document.querySelector('#errorBanner')?.textContent");
+      if (error) throw new Error(`${label}: ${error}`);
+      await wait(100);
+    }
+    throw new Error(`${label} timed out`);
+  };
+  const database = new URL(target.url).searchParams.get("db");
+  await evaluate(`new Promise((resolve,reject)=>{
+    const request=indexedDB.open(${JSON.stringify(database)});
+    request.onerror=()=>reject(request.error);
+    request.onsuccess=()=>{
+      const db=request.result;
+      const tx=db.transaction(['snapshots','snapshotChunks','settings'],'readwrite');
+      const older=[
+        {id:'old-a',mac:'02:A1:00:00:00:01',manufacturer:'Huawei',model:'T50',switchIp:'10.0.0.3',source:'Main'},
+        {id:'old-b',mac:'02:A1:00:00:00:02',manufacturer:'Cisco',model:'X50',switchIp:'10.0.0.30',room:'101',source:'Main'},
+        {id:'old-c',mac:'02:A1:00:00:00:03',manufacturer:'Huawei',model:'T51',switchIp:'10.0.0.3',source:'Main'},
+      ];
+      const latest=Array.from({length:120},(_,i)=>({id:'current-'+i,mac:'02:A2:00:00:00:'+i.toString(16).padStart(2,'0').toUpperCase(),
+        manufacturer:['Huawei',' huawei ','Cisco'][i%3],model:['T50','t50','Room Bar','room bar','X50'][i%5],
+        ip:'192.0.2.'+(i%4+1),switchIp:'10.2.0.'+(i%2+1),room:'100',address:'Site '+(i%2+1),source:'Main'}));
+      for(let day=1;day<=18;day++){
+        const id='run-day-'+day;
+        const rows=day===1?older:day===4?[older[2]]:latest;
+        const createdAt=new Date(2026,10,day,12).toISOString();
+        tx.objectStore('snapshots').put({id,snapshotType:'final',name:id,createdAt,deviceCount:rows.length,mainUniqueMacs:rows.length,chunkCount:1});
+        tx.objectStore('snapshotChunks').put({snapshotId:id,index:0,devices:rows});
+      }
+      tx.objectStore('settings').put({key:'activeSnapshotId',value:'run-day-18'});
+      tx.oncomplete=()=>{db.close();resolve(true)};
+      tx.onabort=()=>{db.close();reject(tx.error)};
+    };
+  })`);
+  await reloadDatabaseAndWait(database);
+  await command("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  await evaluate("document.querySelector('[data-view=analytics]').click()");
+  const dashboardCounts = await check(`(()=>{const items=[...document.querySelectorAll('[data-distinct-value]')];return items.length===8 && Object.fromEntries(items.map(item=>[item.dataset.distinctValue,Number(item.querySelector('strong').textContent.replace(/\\D/g,''))]))})()`, "Unique Dashboard counters");
+  const expected = { mac: 120, ip: 4, switch: 2, address: 2, room: 2, vendor: 2, model: 3, smartroom: 0 };
+  if (Object.entries(expected).some(([field, value]) => dashboardCounts[field] !== value)) throw new Error("Distinct counts disagreed with the selected Final: " + JSON.stringify(dashboardCounts));
+  await check("document.querySelector('#progressPanel').hidden", "Overview progress notification clears");
+  const compact = await evaluate(`(()=>{const panel=document.querySelector('#dashboardDistinctPanel');const bottom=panel.getBoundingClientRect().bottom;return {visible:bottom<=innerHeight,bottom,viewport:innerHeight,open:document.querySelectorAll('.analytics-group[open]').length,wide:document.documentElement.scrollWidth>innerWidth}})()`);
+  const screenshot = await command("Page.captureScreenshot", { format: "png" });
+  writeFileSync(resolve("dist/analytics-compact-overview-smoke.png"), Buffer.from(screenshot.data, "base64"));
+  if (!compact.visible || compact.open || compact.wide) throw new Error("Dashboard overview did not fit the desktop viewport: " + JSON.stringify(compact));
+  await evaluate(`document.querySelectorAll('.analytics-group')[0].querySelector('summary').click();document.querySelectorAll('.analytics-group')[1].querySelector('summary').click()`);
+  await check("document.querySelectorAll('.analytics-group[open]').length===1 && document.querySelectorAll('.analytics-group')[1].open", "Expandable analytics sections share one open panel");
+  await check("window.Chart.getChart(document.querySelector('#pyqtFieldCoverageChart'))?.data.datasets[0].data[1]===100 && document.querySelector('#pyqtFieldCoverageChart').height>0", "Coverage is shown as percent of device rows");
+  await evaluate("document.querySelectorAll('.analytics-group')[1].open=false;document.querySelector('#openMainAbsenceButton').click()");
+  await evaluate(`(()=>{const form=document.querySelector('[data-main-absence-period]');form.elements.from.value='2026-11-02';form.elements.to.value='2026-11-18';form.elements.moreThan.value='15';form.requestSubmit()})()`);
+  await check("document.querySelector('[data-main-absence-total]')?.textContent.includes('Нет в 16') && document.querySelectorAll('[data-main-absence-detail]').length===2", "More than 15 consecutive files within the date range");
+  await evaluate(`(()=>{const f=document.querySelector('[data-main-absence-filters]');f.elements.manufacturer.value='Huawei';f.elements.model.value='T50';f.elements.switchIp.value='10.0.0.3';f.elements.room.value='unassigned';f.elements.room.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+  await check("document.querySelectorAll('[data-main-absence-detail]').length===1 && document.querySelector('[data-main-absence-detail]').textContent==='02:A1:00:00:00:01'", "Combined report filters");
+  await evaluate(`(()=>{const parts=[];Object.defineProperty(window,'showSaveFilePicker',{configurable:true,value:async()=>({createWritable:async()=>new WritableStream({write(part){parts.push(part)},close(){window.__absenceFixtureXlsx=new Blob(parts)}})})});document.querySelector('[data-main-absence-export]').click()})()`);
+  await check("Boolean(window.__absenceFixtureXlsx)", "Filtered report XLSX download");
+  const bytes = await evaluate("(async()=>Array.from(new Uint8Array(await window.__absenceFixtureXlsx.arrayBuffer())))()");
+  const workbook = readZipEntries(Buffer.from(bytes));
+  const detail = workbook.get("xl/worksheets/sheet1.xml").toString("utf8");
+  const parameters = workbook.get("xl/worksheets/sheet2.xml").toString("utf8");
+  if ((detail.match(/<row\b/g) || []).length !== 2 || !detail.includes("02:A1:00:00:00:01") || !detail.includes("<v>17</v>")
+    || !parameters.includes("<v>16</v>") || !parameters.includes("2026-11-02") || !parameters.includes("10.0.0.3")) {
+    throw new Error("The workbook did not preserve the current streak, threshold and report filters");
+  }
+  console.log(JSON.stringify({ dashboardCounts, compact, threshold: 15, matched: 2, exported: 1, ok: true }));
+  await command("Browser.close");
+  socket.close();
+  process.exit(0);
+}
+
 if (process.argv.includes("--switch-address-exports-only")) {
   const check = async (expression, label) => {
     for (let attempt = 0; attempt < 300; attempt++) {
@@ -958,6 +1031,7 @@ if (process.argv.includes("--dashboard-history-signs-only")) {
   await runFinal({name:"history_second.csv",rows:[row("01","HISTORY-A","Model A"),row("02","HISTORY-B","Model B"),row("03","HISTORY-C","Model C")],count:2});
   await runFinal({name:"history_third.csv",rows:[row("01","HISTORY-A","Model A2"),row("03","HISTORY-C","Model C"),row("04","HISTORY-D","Model D","")],count:3});
   await evaluate(`document.querySelector('[data-view="analytics"]').click()`);
+  await evaluate("document.querySelector('.analytics-group').open=true");
   let state=null;
   for(let attempt=0;attempt<300;attempt+=1){
     await wait(100);
@@ -974,7 +1048,7 @@ if (process.argv.includes("--dashboard-history-signs-only")) {
     ||JSON.stringify(added)!==JSON.stringify([1,1])||JSON.stringify(absent)!==JSON.stringify([0,1])
     ||JSON.stringify(totals?.labels)!==JSON.stringify(['снимок объединения history_first.csv','снимок объединения history_second.csv','снимок объединения history_third.csv'])
     ||JSON.stringify(totals?.datasets?.[0]?.data)!==JSON.stringify([2,3,3])
-    ||state.trendSizes.some(height=>height<240||height>350))throw new Error(`Final history trend axes, counts, or full snapshot sequence are incorrect: ${JSON.stringify({state,presence,totals,added,absent})}`);
+    ||state.trendSizes.some(height=>height<150||height>240))throw new Error(`Final history trend axes, counts, or full snapshot sequence are incorrect: ${JSON.stringify({state,presence,totals,added,absent})}`);
   const coverage = state.configs.find((item) => item.canvasId === "pyqtFieldCoverageChart");
   if (coverage?.datasets[0]?.data[coverage.labels.indexOf("Адрес")] !== 100) throw new Error(`Confirmed switch address missing from Dashboard: ${JSON.stringify(coverage)}`);
   const compactLayout = [];
@@ -987,7 +1061,7 @@ if (process.argv.includes("--dashboard-history-signs-only")) {
       const plot = canvas.getBoundingClientRect();
       return { width: plot.width, height: plot.height, frameWidth: frame.width, frameHeight: frame.height };
     })`);
-    if (charts.some(chart => chart.width <= 0 || chart.height < 240 || chart.height > 350
+    if (charts.some(chart => chart.width <= 0 || chart.height < 150 || chart.height > 240
       || Math.abs(chart.frameWidth - chart.width) > 1 || Math.abs(chart.frameHeight - chart.height) > 1)) {
       throw new Error(`Chart canvas does not fit its compact frame at ${width}px: ${JSON.stringify(charts)}`);
     }
@@ -1111,6 +1185,7 @@ if (process.argv.includes("--dashboard-summary-parity-only")) {
    await evaluate(`history.replaceState(null,"",location.pathname+location.search+"#analytics")`);
    const restored = await reloadDatabaseAndWait(databaseName);
    if (restored.db !== databaseName || !restored.status.includes("1 снимок объединения") || await evaluate(`location.hash`) !== "#analytics") throw new Error(`Direct Analytics bootstrap did not restore the saved Final: ${JSON.stringify({ restored, hash: await evaluate(`location.hash`) })}`);
+  await evaluate("document.querySelectorAll('.analytics-group').forEach((group,index)=>{group.removeAttribute('name');group.open=index>0})");
   let dashboard=null;
   for(let attempt=0;attempt<300;attempt+=1){
     await wait(100);
@@ -4051,9 +4126,9 @@ if (process.argv.includes("--analytics-cache-reopen-only")) {
     await wait(100);
     firstRender = await evaluate(`(()=>({active:document.querySelector('#analyticsView')?.classList.contains('active'),loading:!document.querySelector('#analyticsLoadingStatus')?.hidden,overview:document.querySelector('#datasetOverview')?.innerText||'',occupancy:document.querySelector('#roomOccupancyStatus')?.textContent||'',transactions:window.__smokeSnapshotChunkTransactions||0,error:!document.querySelector('#errorBanner').hidden,message:document.querySelector('#errorBanner span')?.textContent||''}))()`);
     if (firstRender.error) throw new Error(`Initial analytics render failed: ${firstRender.message}`);
-    if (firstRender.active && !firstRender.loading && firstRender.overview.includes('Устройств') && firstRender.occupancy.includes('помещений 2')) break;
+    if (firstRender.active && !firstRender.loading && firstRender.overview.includes('MAC-адресов') && firstRender.occupancy.includes('помещений 2')) break;
   }
-  if (!firstRender?.overview.includes('Устройств') || !firstRender.overview.includes('3') || firstRender.transactions < 1) throw new Error(`Initial analytics did not read the expected Final chunks: ${JSON.stringify(firstRender)}`);
+  if (!firstRender?.overview.includes('MAC-адресов') || !firstRender.overview.includes('3') || firstRender.transactions < 1) throw new Error(`Initial analytics did not read the expected Final chunks: ${JSON.stringify(firstRender)}`);
   const analyticsDetails = await evaluate(`(()=>({report:document.querySelector('#analyticsReportPreview')?.textContent||'',occupancy:document.querySelector('#roomOccupancyStatus')?.textContent||'',ranking:document.querySelector('#roomOccupancyRanking')?.innerText||'',topology:document.querySelector('#topologySummary')?.innerText||'',exportDisabled:document.querySelector('#exportAnalyticsReportButton')?.disabled,charts:[...document.querySelectorAll('#analyticsView canvas')].map(canvas=>({label:canvas.getAttribute('aria-label')||'',width:canvas.getBoundingClientRect().width,height:canvas.height}))}))()`);
   if (!analyticsDetails.report.includes('CIMSYS Inc') || !analyticsDetails.report.includes('Cache Smoke Model') || !analyticsDetails.report.includes('Other Vendor')
     || !analyticsDetails.report.includes('Third Cache Model') || !analyticsDetails.report.includes('Second Smoke Room')
@@ -5976,10 +6051,10 @@ if (process.argv.includes("--stress-only") || process.argv.includes("--xlsx-stre
     dashboard = await evaluate(`(()=>({loading:!document.querySelector('#analyticsLoadingStatus').hidden,stage:document.querySelector('#analyticsLoadingStatus').textContent,kpis:document.querySelector('#analyticsKpis').textContent.replace(/\\s+/g,' '),overview:document.querySelector('#datasetOverview').textContent.replace(/\\s+/g,''),temporal:document.querySelector('#temporalSummary').textContent.replace(/\\s+/g,' '),error:!document.querySelector('#errorBanner').hidden,message:document.querySelector('#errorBanner span')?.textContent||''}))()`);
     if (dashboard.stage !== previous) { previous = dashboard.stage; changedAt = Date.now(); console.log(`browser smoke: stress-only progress: ${previous}`); }
     if (dashboard.error) throw new Error(`Stress-only Dashboard error: ${dashboard.message}`);
-    if (!dashboard.loading && dashboard.overview.includes(`Устройств${stressRows}`) && dashboard.temporal.includes(`Уникальных MAC${formattedStressRows(stressRows * 2)}`)) break;
+    if (!dashboard.loading && dashboard.overview.includes(`MAC-адресов${stressRows}`) && dashboard.temporal.includes(`Уникальных MAC${formattedStressRows(stressRows * 2)}`)) break;
     if (Date.now() - changedAt > 90_000) throw new Error(`Stress-only Dashboard made no progress for 90 seconds: ${JSON.stringify(dashboard)}`);
   }
-  if (dashboard?.loading || !dashboard?.overview.includes(`Устройств${stressRows}`) || !dashboard.kpis.includes(`Отсутствуют ${formattedStressRows(stressRows)}`) || !dashboard.kpis.includes("Без изменений 0") || !dashboard.temporal.includes(`Уникальных MAC${formattedStressRows(stressRows * 2)}`)) {
+  if (dashboard?.loading || !dashboard?.overview.includes(`MAC-адресов${stressRows}`) || !dashboard.kpis.includes(`Отсутствуют ${formattedStressRows(stressRows)}`) || !dashboard.kpis.includes("Без изменений 0") || !dashboard.temporal.includes(`Уникальных MAC${formattedStressRows(stressRows * 2)}`)) {
     throw new Error(`Stress-only pair Dashboard/temporal results are incomplete: ${JSON.stringify({ pair, activeSnapshotId, dashboard })}`);
   }
   let originalBlobEvidence = null;
@@ -6248,9 +6323,9 @@ if (analyticsStagesOnly) {
   for (let attempt = 0; attempt < 300; attempt += 1) {
     await wait(100);
     completedStage = await evaluate(`(()=>({loading:!document.querySelector('#analyticsLoadingStatus').hidden,error:!document.querySelector('#errorBanner').hidden,message:document.querySelector('#errorBanner span')?.textContent||'',overview:document.querySelector('#datasetOverview').textContent,clusters:document.querySelector('#clusterSummary').textContent,idle:window.__smokeAnalyticsIdleState()}))()`);
-    if (!completedStage.loading && completedStage.overview.includes("Устройств") && completedStage.clusters.includes("устройств")) break;
+    if (!completedStage.loading && completedStage.overview.includes("MAC-адресов") && completedStage.clusters.includes("устройств")) break;
   }
-  if (completedStage?.loading || completedStage?.error || !completedStage?.overview.includes("Устройств") || !completedStage?.clusters.includes("устройств") || completedStage.idle.entries.filter((entry) => entry.ran).map((entry) => entry.id).join(",") !== String(latestPending)) throw new Error(`Latest idle analytics details did not finish exclusively after the pair summary: ${JSON.stringify({initialStage,afterFirstRefresh,afterSecondRefresh,completedStage})}`);
+  if (completedStage?.loading || completedStage?.error || !completedStage?.overview.includes("MAC-адресов") || !completedStage?.clusters.includes("устройств") || completedStage.idle.entries.filter((entry) => entry.ran).map((entry) => entry.id).join(",") !== String(latestPending)) throw new Error(`Latest idle analytics details did not finish exclusively after the pair summary: ${JSON.stringify({initialStage,afterFirstRefresh,afterSecondRefresh,completedStage})}`);
   await evaluate(`window.__smokeSnapshotChunkReads=0;const button=document.querySelector('#refreshTemporalButton');button.click();button.click()`);
   let temporalDuplicateResult = null;
   for (let attempt = 0; attempt < 300; attempt += 1) {
@@ -6267,7 +6342,7 @@ if (analyticsStagesOnly) {
 if (analytics.error || !/Устройства\s+4/.test(analyticsText) || !/Разные IP коммутатора NEW\s+1/.test(analyticsText)) {
   throw new Error(`Некорректная аналитика: ${JSON.stringify(analytics)}`);
 }
-if (!analytics.overview.includes("Устройств") || !analytics.clusters.includes("устройств") || !analytics.topology.includes("устройств")) {
+if (!analytics.overview.includes("MAC-адресов") || !analytics.clusters.includes("устройств") || !analytics.topology.includes("устройств")) {
   throw new Error(`Полные сводки аналитики не отображаются: ${JSON.stringify(analytics)}`);
 }
 if (analytics.rosterHeading !== "Все устройства" || analytics.rosterRows !== 4 || !analytics.rosterText.includes("Устройств: 4")) throw new Error(`Общий Dashboard roster не показывает весь текущий снимок объединения: ${JSON.stringify(analytics)}`);
@@ -6601,7 +6676,7 @@ if (process.argv.includes("--optional-host-transfer-only")) {
 if (process.argv.includes("--dashboard-cache-reload-only")) {
   let cachedReport = null;
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    cachedReport = await evaluate(`new Promise((resolve,reject)=>{const opening=indexedDB.open(new URL(location.href).searchParams.get('db'));opening.onerror=()=>reject(opening.error);opening.onsuccess=()=>{const db=opening.result;const tx=db.transaction('analyticsCache','readonly');const request=tx.objectStore('analyticsCache').openCursor();let found=null;request.onsuccess=()=>{const cursor=request.result;if(!cursor)return;const value=cursor.value.value;if(cursor.value.key.startsWith('selected-final-dataset-v14:')&&value?.dataset?.reportText){found={key:cursor.value.key,reportText:value.dataset.reportText,devices:value.dataset.summary?.devices};return}cursor.continue()};tx.oncomplete=()=>{db.close();resolve(found)};tx.onerror=()=>{db.close();reject(tx.error)}}})`);
+    cachedReport = await evaluate(`new Promise((resolve,reject)=>{const opening=indexedDB.open(new URL(location.href).searchParams.get('db'));opening.onerror=()=>reject(opening.error);opening.onsuccess=()=>{const db=opening.result;const tx=db.transaction('analyticsCache','readonly');const request=tx.objectStore('analyticsCache').openCursor();let found=null;request.onsuccess=()=>{const cursor=request.result;if(!cursor)return;const value=cursor.value.value;if(cursor.value.key.startsWith('selected-final-dataset-v15:')&&value?.dataset?.reportText){found={key:cursor.value.key,reportText:value.dataset.reportText,devices:value.dataset.summary?.devices};return}cursor.continue()};tx.oncomplete=()=>{db.close();resolve(found)};tx.onerror=()=>{db.close();reject(tx.error)}}})`);
     if (cachedReport) break;
     await wait(100);
   }
@@ -6615,7 +6690,7 @@ if (process.argv.includes("--dashboard-cache-reload-only")) {
     restoredDashboard = await evaluate(`(()=>({loading:!document.querySelector('#analyticsLoadingStatus').hidden,error:!document.querySelector('#errorBanner').hidden,message:document.querySelector('#errorBanner span')?.textContent||'',kpis:document.querySelector('#analyticsKpis').textContent.replace(/\\s+/g,' '),overview:document.querySelector('#datasetOverview').textContent.replace(/\\s+/g,' '),report:document.querySelector('#analyticsReportPreview').textContent}))()`);
     if (!restoredDashboard.loading && restoredDashboard.report.includes("Всего устройств: 4")) break;
   }
-  if (restored.error || restoredDashboard?.error || restoredDashboard?.loading || !/Устройства\s+4/.test(restoredDashboard?.kpis || "") || !restoredDashboard?.overview.includes("Устройств") || !restoredDashboard?.report.includes("Всего устройств: 4")) {
+  if (restored.error || restoredDashboard?.error || restoredDashboard?.loading || !/Устройства\s+4/.test(restoredDashboard?.kpis || "") || !restoredDashboard?.overview.includes("MAC-адресов") || !restoredDashboard?.report.includes("Всего устройств: 4")) {
     throw new Error(`The complete cached dashboard/report did not recover after reopening the same IndexedDB: ${JSON.stringify({restored,restoredDashboard,cachedReport:cachedReport.key})}`);
   }
   console.log("browser smoke: complete dashboard aggregates and text report are restored from the signed IndexedDB cache after browser restart");
@@ -7184,8 +7259,8 @@ if (changedRoomDialog.rooms[0]?.loadButton) {
 const chartGroupState = await evaluate("(()=>{const groups=[...document.querySelectorAll('#analyticsView .analytics-groups > details.analytics-group')];return{labels:groups.map((group)=>group.querySelector('summary span')?.textContent.trim()||''),canCollapse:groups[0]?.querySelector('summary')?.tagName==='SUMMARY'}})()");
 if (chartGroupState.labels.join("|") !== "Динамика сети|Состав и качество данных|Расширенная аналитика" || !chartGroupState.canCollapse) throw new Error("Dashboard chart groups are not compact/collapsible: " + JSON.stringify(chartGroupState));
 await evaluate("document.querySelector('#analyticsView .analytics-groups > details.analytics-group > summary').click()");
-const groupCollapsed = await evaluate("!document.querySelector('#analyticsView .analytics-groups > details.analytics-group').open");
-if (!groupCollapsed) throw new Error("Dashboard's first analytics group did not collapse from its summary");
+const groupExpanded = await evaluate("document.querySelector('#analyticsView .analytics-groups > details.analytics-group').open");
+if (!groupExpanded) throw new Error("Dashboard's first analytics group did not open from its summary");
 await evaluate("document.querySelector('#analyticsView .analytics-groups > details.analytics-group > summary').click();document.querySelector('#detailsDialog').close()");
 console.log("browser smoke: all-changed-room KPI " + changedRoomKpi + " matches " + changedRoomDialog.rooms.length + " address-bearing expandable room card(s), and the three analytics chart groups collapse");
 
@@ -7672,10 +7747,10 @@ for (let attempt = 0; attempt < 7200; attempt += 1) {
   if (fullFinalAnalytics.loading && Date.now() - analyticsProgressChangedAt > 240_000) {
     throw new Error(`Dashboard не сообщил о новом этапе аналитики более 240 секунд: ${JSON.stringify(fullFinalAnalytics)}`);
   }
-if ((fullFinalAnalytics.overview.includes('Устройств5000') && !fullFinalAnalytics.loading)
+if ((fullFinalAnalytics.overview.includes('MAC-адресов5000') && !fullFinalAnalytics.loading)
     || fullFinalAnalytics.loadingText.includes('остановлены') || (fullFinalAnalytics.error && !fullFinalAnalytics.loading)) break;
 }
-if (fullFinalAnalytics?.error || fullFinalAnalytics?.historyError || fullFinalAnalytics?.loading || !fullFinalAnalytics?.overview.includes('Устройств5000') || !fullFinalAnalytics?.kpis.includes('Отсутствуют 5 000') || !fullFinalAnalytics?.kpis.includes('Без изменений 0') || fullFinalAnalytics.current !== largeAnalyticsPair.current) throw new Error(`Dashboard удержал неверные KPI или не сравнил два снимок объединения по 5 000 устройств: ${JSON.stringify({largeAnalyticsPair,fullFinalAnalytics})}`);
+if (fullFinalAnalytics?.error || fullFinalAnalytics?.historyError || fullFinalAnalytics?.loading || !fullFinalAnalytics?.overview.includes('MAC-адресов5000') || !fullFinalAnalytics?.kpis.includes('Отсутствуют 5 000') || !fullFinalAnalytics?.kpis.includes('Без изменений 0') || fullFinalAnalytics.current !== largeAnalyticsPair.current) throw new Error(`Dashboard удержал неверные KPI или не сравнил два снимок объединения по 5 000 устройств: ${JSON.stringify({largeAnalyticsPair,fullFinalAnalytics})}`);
 if (!selectedPairKpisVisibleBeforeDetails) throw new Error(`KPI выбранной пары снимок объединения не появились до завершения фоновых подробных сводок: ${JSON.stringify({largeAnalyticsPair,fullFinalAnalytics})}`);
 if (!analyticsInterruptedAndRestarted) throw new Error("Dashboard loading was not interrupted and restarted after navigation");
 await evaluate(`document.querySelector('[data-view="search"]').click()`);

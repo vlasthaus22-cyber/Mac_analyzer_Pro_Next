@@ -1,4 +1,5 @@
 import { isDashboardWidgetVisible } from "./analytics-dashboard-settings.js";
+import { analyticsDistinctValueItems } from "./analytics-detail.js";
 import { text as normalizeText } from "./normalize.js";
 
 const KPI_LABELS = Object.freeze([
@@ -73,6 +74,7 @@ export function buildAnalyticsDashboardExportModel(analytics, settings) {
       value: Object.hasOwn(scopedKpis, key) ? scopedKpis[key] : Number(analytics.kpis[key]) || 0,
     }))
       .filter(({ key }) => isDashboardWidgetVisible(settings, `kpi:${key}`)),
+    distinctValues: Number.isSafeInteger(analytics.dataset?.summary?.uniqueMacs) ? analyticsDistinctValueItems(analytics.dataset) : [],
     charts,
   };
 }
@@ -174,25 +176,28 @@ export function analyticsSummaryXlsxSheets(analytics, readRankedPage, { pageSize
     ["С портом подключения", countWithPercent(coverage.port?.count)],
     ["Уникальных производителей", Number(summary.uniqueVendors) || 0],
     ["Уникальных моделей", Number(summary.uniqueModels) || 0],
-    ["Уникальных помещений", Number(analytics.dataset?.roomOccupancy?.uniqueRooms ?? summary.uniqueRooms) || 0],
+    ["Уникальных помещений", Number(summary.uniqueLocations ?? analytics.dataset?.roomOccupancy?.uniqueRooms ?? summary.uniqueRooms) || 0],
     ["Уникальных коммутаторов", Number(summary.uniqueSwitches) || 0],
+    ["Уникальных MAC-адресов", Number(summary.uniqueMacs) || 0],
+    ["Уникальных IP устройств", Number(summary.uniqueIps) || 0],
+    ["Уникальных адресов", Number(summary.uniqueAddresses) || 0],
   ];
   const sheet = (name, headings, rows) => ({ name, headings, rows: (async function* () { yield* rows; })() });
   const list = (metric, options = {}) => rankedAnalyticsRows(readRankedPage, queryId, metric, total, { pageSize, ...options });
   return [
     sheet("Общая статистика", ["Показатель", "Значение"], statistics),
     sheet("Производители", ["Производитель", "Количество", "Процент"], list("vendor", { requireRows: total > 0 })),
-    sheet("Модели", ["Модель", "Количество", "Процент"], list("model", { limit: 50, expectedTotal: Number(summary.uniqueModels) || 0, exclude: (label) => !normalizeText(label) })),
-    sheet("Помещения", ["Помещение", "Количество", "Процент"], list("room", { exclude: (label) => !normalizeText(label) })),
+    sheet("Модели", ["Модель", "Устройств", "Доля устройств"], list("model", { expectedTotal: Number(summary.uniqueModels) || 0, exclude: (label) => !normalizeText(label) })),
+    sheet("Помещения", ["Помещение", "Количество", "Процент"], list("occupancy-room", { exclude: (label) => !normalizeText(label) })),
     sheet("Коммутаторы", ["IP коммутатора", "Количество устройств", "Процент"], list("switch", { expectedTotal: Number(summary.uniqueSwitches) || 0 })),
-    sheet("Заполненность полей", ["Поле", "Заполнено", "Процент"], [
-      ["Производитель", countWithPercent(summary.knownVendors), percentage(summary.knownVendors)],
-      ["Модель", countWithPercent(summary.withModel), percentage(summary.withModel)],
-      ["IP-адрес", countWithPercent(summary.withIp), percentage(summary.withIp)],
-      ["Физический адрес", countWithPercent(summary.withAddress), percentage(summary.withAddress)],
-      ["Помещение", countWithPercent(summary.withRoom), percentage(summary.withRoom)],
-      ["IP коммутатора", countWithPercent(summary.withSwitch), percentage(summary.withSwitch)],
-      ["Порт подключения", countWithPercent(coverage.port?.count), percentage(coverage.port?.count)],
+    sheet("Заполненность полей", ["Поле", "Устройств с заполненным полем", "Доля устройств", "Уникальных значений"], [
+      ["Производитель", summary.knownVendors || 0, percentage(summary.knownVendors), summary.uniqueVendors || 0],
+      ["Модель", summary.withModel || 0, percentage(summary.withModel), summary.uniqueModels || 0],
+      ["IP-адрес", summary.withIp || 0, percentage(summary.withIp), summary.uniqueIps ?? ""],
+      ["Физический адрес", summary.withAddress || 0, percentage(summary.withAddress), summary.uniqueAddresses ?? ""],
+      ["Помещение", summary.withRoom || 0, percentage(summary.withRoom), summary.uniqueLocations ?? ""],
+      ["IP коммутатора", summary.withSwitch || 0, percentage(summary.withSwitch), summary.uniqueSwitches || 0],
+      ["Порт подключения", coverage.port?.count || 0, percentage(coverage.port?.count), ""],
     ]),
   ];
 }
@@ -213,7 +218,13 @@ export function* analyticsDashboardHtmlChunks(analytics, createdAt = new Date(),
   for (const { label, value } of model.kpis) {
     yield `<li><strong>${htmlEscape(label)}:</strong> ${htmlEscape(typeof value === "number" ? value.toLocaleString("ru-RU") : value)}</li>`;
   }
-  yield "</ul></header>";
+  yield "</ul>";
+  if (model.distinctValues.length) {
+    yield "<h2>Уникальные значения</h2><ul>";
+    for (const { label, value } of model.distinctValues) yield `<li><strong>${htmlEscape(label)}</strong> ${value.toLocaleString("ru-RU")}</li>`;
+    yield "</ul>";
+  }
+  yield "</header>";
   for (const chart of model.charts) {
     const headings = chart.type === "line"
       ? chart.datasets.map(({ label }) => `<th scope="col">${htmlEscape(label)}</th>`).join("")

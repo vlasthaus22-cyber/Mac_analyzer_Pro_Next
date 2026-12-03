@@ -79,6 +79,11 @@ Smoke сам дожидается DevTools endpoint, выбирает вклад
 папки через интерфейс. Для проверки папки подайте собранный HTML с loopback
 сервера на `127.0.0.1`, где Chrome разрешает доступ к тестовой папке OPFS.
 
+Сценарий `--absence-filters-compact-dashboard-only` проверяет автономный HTML
+в области 1440 × 900. Он сверяет уникальные значения на 120 устройствах,
+проверяет сворачиваемые разделы, задаёт диапазон дат и порог 15, применяет
+фильтры и сверяет итоговый XLSX со строками на экране.
+
 Для проверки UI-анализа одного файла во всех заявленных форматах используйте отдельный Edge-профиль и свежую disposable IndexedDB, затем запустите `node tools/browser-smoke.mjs 9333 $appUrl --single-file-all-formats-only`. Сценарий загружает CSV, TSV, TXT, JSON, XLSX, XLSM и legacy XLS через штатный file input, применяет mapping review, запускает анализ и сверяет точное число устройств с сохранённой записью single-analysis. Режим использует `tests/fixtures/legacy-devices.xls`; другие тестовые файлы формируются в памяти и не меняют рабочую базу.
 
 Для browser smoke сортировки #638 используйте отдельный headless Edge-профиль и новую disposable IndexedDB, затем запустите `node tools/browser-smoke.mjs 9333 $appUrl --table-sorter-parity-only`. Сценарий сортирует сохранённый Inventory по MAC в обоих направлениях через IndexedDB index, создаёт три одноразовых IP→address rules через Data UI и проверяет DOM-сортировку обычной таблицы кликом, Space и Enter с доступным `aria-sort` и естественным числовым порядком IP.

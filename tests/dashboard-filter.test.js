@@ -1,13 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { packAlternateMacsInPlace } from "../src/core/identity.js";
-import { createDashboardDeviceMatcher, dashboardDeviceMatchesFilters, dashboardFilterOptions, dashboardStatusForKpi, filterDashboardDevicesInPlace, normalizeDashboardFilters } from "../src/core/dashboard-filter.js";
+import { createDashboardDeviceMatcher, dashboardDeviceMatchesFilters, dashboardFilterOptions, dashboardRoomLocationKey, dashboardStatusForKpi, filterDashboardDevicesInPlace, normalizeDashboardFilters } from "../src/core/dashboard-filter.js";
 
 const devices = [
   { mac: "00:11:22:33:44:51", manufacturer: "Vendor A", model: "Codec Alpha", room: "Boardroom 1", ip: "192.168.1.51" },
   { mac: "00-11-22-33-44-52", vendor: "Vendor B", model: "Display Beta", room: "Boardroom 2", ip: "192.168.1.52" },
   { mac: "00:11:22:33:44:53", manufacturer: "Vendor A", model: "Display Gamma", room: "Boardroom 2", ip: "192.168.1.53" },
 ];
+
+test("the physical-room drilldown keeps identically named rooms at different sites separate", () => {
+  const first = { room: "101", address: "Site One" };
+  const second = { room: "101", address: "Site Two" };
+  assert.deepEqual([first, second].filter(createDashboardDeviceMatcher({ room: "101" })), [first, second]);
+  assert.deepEqual([first, second].filter(createDashboardDeviceMatcher({ room: dashboardRoomLocationKey(first) })), [first]);
+});
 
 test("Dashboard filters match full scalar search, normalized MAC, manufacturer aliases and exact room", () => {
   assert.equal(dashboardDeviceMatchesFilters(devices[0]), true);

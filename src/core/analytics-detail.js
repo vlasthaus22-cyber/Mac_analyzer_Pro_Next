@@ -1,6 +1,7 @@
 import { csvQuoteMinimal } from "./csv-cell.js";
 
-import { firstMac, hasKnownRoom, normalizeIp, text as normalizeText } from "./normalize.js";
+import { firstMac, hasKnownRoom, keyText, normalizeIp, text as normalizeText } from "./normalize.js";
+import { dashboardRoomLocationKey } from "./dashboard-filter.js";
 
   const unknownVendors = new Set(["", "unknown", "не определено", "неизвестный вендор", "unknown vendor"]);
   const unknownValues = new Set(["", "unknown", "не указано", "не определено", "без помещения"]);
@@ -32,6 +33,29 @@ function pyqtFieldCoverageChartItems(dataset = {}) {
     const filled = Math.min(total, Math.max(0, Number(count) || 0));
     return { label, value: total ? Math.round(filled / total * 1000) / 10 : 0, filled, total };
   });
+}
+
+export const ANALYTICS_DISTINCT_METRICS = ["unique-mac", "unique-ip", "unique-address"];
+
+function observeAnalyticsDistinctValues(device, add) {
+  const address = text(device.address || device.physicalAddress);
+  add("unique-mac", firstMac(device.mac, device.macFormatted, device.mac_formatted));
+  add("unique-ip", normalizeIp(device.ip));
+  add("unique-address", keyText(address));
+}
+
+export function analyticsDistinctValueItems(dataset = {}) {
+  const summary = dataset?.summary || {};
+  return [
+    { key: "mac", label: "MAC-адресов", value: summary.uniqueMacs },
+    { key: "ip", label: "IP устройств", value: summary.uniqueIps },
+    { key: "switch", label: "IP коммутаторов", value: summary.uniqueSwitches },
+    { key: "address", label: "Адресов", value: summary.uniqueAddresses },
+    { key: "room", label: "Помещений", value: summary.uniqueLocations ?? dataset?.roomOccupancy?.uniqueRooms ?? summary.uniqueRooms },
+    { key: "vendor", label: "Производителей", value: summary.uniqueVendors },
+    { key: "model", label: "Моделей", value: summary.uniqueModels },
+    { key: "smartroom", label: "Smartroom ID", value: summary.uniqueSmartrooms },
+  ].map(({ key, label, value }) => ({ key, label, value: Number(value) || 0 }));
 }
 
 function pyqtVendorShareChartItems(dataset = {}) {
@@ -80,7 +104,7 @@ function pyqtRoomDistributionChartItems(dataset = {}) {
     if (field === "switchIp") return text(device?.switchIp || device?.switch_ip, "Без коммутатора");
     if (field === "switchPort") return text(device?.switchPort || device?.switch_port, "Без порта");
     if (field === "smartroomId") return text(device?.smartroomId || device?.smartroom_id, "Без Smartroom ID");
-    return text(field === "vendor" ? (device?.vendor || device?.manufacturer) : device?.[field], {
+    return text(field === "vendor" ? (text(device?.manufacturer) || device?.vendor) : device?.[field], {
       vendor: "Unknown",
       model: "Не определено",
       room: "Без помещения",
@@ -360,11 +384,14 @@ function pyqtRoomDistributionChartItems(dataset = {}) {
     return Array.from(groups.values());
   }
 
-  function materializeAnalyticsBuckets(metrics) {
+  function materializeAnalyticsBuckets(metrics, labels = new Map()) {
     const result = {};
     for (const [metric, rows] of metrics) {
       const buckets = [];
-      for (const [value, count] of rows) buckets.push({ value, count, data: { label: value } });
+      const distinctOnly = ANALYTICS_DISTINCT_METRICS.includes(metric);
+      for (const [value, count] of rows) {
+        buckets.push(distinctOnly ? { value, count } : { value, count, data: { label: labels.get(metric)?.get(value) || value } });
+      }
       result[metric] = buckets;
     }
     return result;
@@ -372,12 +399,16 @@ function pyqtRoomDistributionChartItems(dataset = {}) {
 
   function collectAnalyticsBuckets(devices = []) {
     const metrics = new Map();
-    const fields = ["vendor", "model", "room", "smartroom", "switch", "known-vendor", "room-identity", "occupancy-room", "unassigned-vendor", "unassigned-model"];
+    const fields = ["vendor", "model", "room", "smartroom", "switch", "known-vendor", "room-identity", "occupancy-room", "unassigned-vendor", "unassigned-model", ...ANALYTICS_DISTINCT_METRICS];
     for (const field of fields) metrics.set(field, new Map());
-    const add = (metric, value) => {
-      const label = String(value ?? "");
-      if (!label) return;
-      metrics.get(metric).set(label, (metrics.get(metric).get(label) || 0) + 1);
+    const labels = new Map();
+    const add = (metric, value, label = value) => {
+      if (!value) return;
+      metrics.get(metric).set(value, (metrics.get(metric).get(value) || 0) + 1);
+      if (value !== label) {
+        if (!labels.has(metric)) labels.set(metric, new Map());
+        if (!labels.get(metric).has(value)) labels.get(metric).set(value, label);
+      }
     };
     for (const device of Array.isArray(devices) ? devices : []) {
       if (!device || typeof device !== "object") continue;
@@ -386,11 +417,15 @@ function pyqtRoomDistributionChartItems(dataset = {}) {
       const room = text(device.room);
       const smartroomId = text(device.smartroomId || device.smartroom_id);
       const switchIp = normalizeIp(device.switchIp || device.switch_ip);
-      add("vendor", vendor);
-      if (!unknownVendors.has(vendor.toLowerCase())) add("known-vendor", vendor);
-      if (!unknownModels.has(model.toLowerCase())) add("model", model);
+      const vendorKey = keyText(vendor);
+      add("vendor", vendorKey || "Unknown", vendorKey ? vendor : "Unknown");
+      if (!unknownVendors.has(vendor.toLowerCase())) add("known-vendor", vendorKey, vendor);
+      if (!unknownModels.has(model.toLowerCase())) add("model", keyText(model), model);
       if (room) add("room", room);
-      if (hasKnownRoom(device)) add("occupancy-room", room || `Smartroom ID ${smartroomId}`);
+      if (hasKnownRoom(device)) {
+        const area = text(device.address || device.physicalAddress) || [device.city, device.site, device.floor].map((value) => text(value)).filter(Boolean).join(" · ");
+        add("occupancy-room", dashboardRoomLocationKey(device), area ? `${room} · ${area}` : room);
+      }
       else {
         add("unassigned-vendor", vendor || "Unknown");
         add("unassigned-model", model || "Unknown");
@@ -398,8 +433,9 @@ function pyqtRoomDistributionChartItems(dataset = {}) {
       if (smartroomId) add("smartroom", smartroomId);
       if (switchIp && !unknownValues.has(switchIp.toLowerCase())) add("switch", switchIp);
       if (smartroomId || room) add("room-identity", smartroomId || room);
+      observeAnalyticsDistinctValues(device, add);
     }
-    return materializeAnalyticsBuckets(metrics);
+    return materializeAnalyticsBuckets(metrics, labels);
   }
 
   function collectTopologyBuckets(devices = []) {
@@ -434,7 +470,7 @@ function pyqtRoomDistributionChartItems(dataset = {}) {
     }));
     const vendors = makeTop("vendor", devices);
     const models = makeTop("model", devices);
-    const rooms = makeTop("room", devices);
+    const rooms = makeTop("occupancy-room", devices);
     const occupancyRooms = (tops["occupancy-room"] || []).map((row) => {
       const count = Number(row.count || 0);
       const percent = roomCount ? Math.round(count / roomCount * 1000) / 10 : 0;
@@ -450,11 +486,14 @@ function pyqtRoomDistributionChartItems(dataset = {}) {
     dataset.summary.uniqueRooms = Number(counts["room-identity"] || 0);
     dataset.summary.uniqueSmartrooms = Number(counts.smartroom || 0);
     dataset.summary.uniqueSwitches = Number(counts.switch || 0);
+    [dataset.summary.uniqueMacs, dataset.summary.uniqueIps, dataset.summary.uniqueAddresses] =
+      ANALYTICS_DISTINCT_METRICS.map((metric) => Number(counts[metric]) || 0);
+    dataset.summary.uniqueLocations = Number(counts["occupancy-room"]) || 0;
     dataset.charts = {
       ...dataset.charts,
       vendors: makeRanked("vendor"),
       models: makeRanked("model"),
-      rooms: makeRanked("room"),
+      rooms: makeRanked("occupancy-room"),
       smartrooms: makeRanked("smartroom"),
       switches: makeRanked("switch"),
     };
@@ -646,8 +685,9 @@ function pyqtRoomDistributionChartItems(dataset = {}) {
       // overlap an ID. This avoids a separate union Set when IDs are present.
       let uniqueRooms = smartrooms.size;
       for (const room of roomsWithoutSmartroomId) if (!smartrooms.has(room)) uniqueRooms += 1;
-      let uniqueKnownVendors = 0;
-      for (const label of vendors.keys()) if (!unknownVendors.has(label.toLowerCase())) uniqueKnownVendors += 1;
+      const uniqueKnownVendors = new Set([...vendors.keys()]
+        .filter((label) => !unknownVendors.has(label.toLowerCase())).map(keyText)).size;
+      const uniqueModels = new Set([...models.keys()].map(keyText)).size;
       const occupancyRooms = top(occupancyCounts || new Map(), assignedRooms, 50).map((item) => ({
         ...item,
         percentOfAssigned: item.percent,
@@ -655,7 +695,7 @@ function pyqtRoomDistributionChartItems(dataset = {}) {
       }));
       const coverage = {
         uniqueVendors: uniqueKnownVendors,
-        uniqueModels: models.size,
+        uniqueModels,
         address: { count: withAddress, percent: devices ? Math.round(withAddress / devices * 1000) / 10 : 0 },
         room: { count: withRoom, percent: devices ? Math.round(withRoom / devices * 1000) / 10 : 0 },
         ip: { count: withIp, percent: devices ? Math.round(withIp / devices * 1000) / 10 : 0 },
@@ -690,7 +730,7 @@ function pyqtRoomDistributionChartItems(dataset = {}) {
           knownVendors,
           unknownVendors: Math.max(0, devices - knownVendors),
           uniqueVendors: uniqueKnownVendors,
-          uniqueModels: models.size,
+          uniqueModels,
           uniqueRooms,
           uniqueSmartrooms: smartrooms.size,
           uniqueSwitches: topologyMap.size,
@@ -757,15 +797,8 @@ function pyqtRoomDistributionChartItems(dataset = {}) {
   }
 
   function renderOverview(payload) {
-    const summary = payload?.summary || {};
-    return barHtml([
-      { label: "Устройств", value: summary.devices || 0 },
-      { label: "Производителей", value: summary.uniqueVendors || 0 },
-      { label: "Моделей", value: summary.uniqueModels || 0 },
-      { label: "Помещений", value: payload?.roomOccupancy?.uniqueRooms ?? summary.uniqueRooms ?? 0 },
-      { label: "Smartroom ID", value: summary.uniqueSmartrooms || 0 },
-      { label: "Коммутаторов", value: summary.uniqueSwitches || 0 },
-    ]);
+    return `<ul class="dashboard-distinct-values">${analyticsDistinctValueItems(payload).map(({ key, label, value }) =>
+      `<li data-distinct-value="${key}"><span>${label}</span><strong>${value.toLocaleString("ru-RU")}</strong></li>`).join("")}</ul>`;
   }
 
   function renderClusters(payload, limit = 30, page = 0) {

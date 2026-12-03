@@ -1,6 +1,29 @@
-import { normalizeMac } from "./normalize.js";
+import { hasKnownRoom, keyText, normalizeIp, normalizeMac } from "./normalize.js";
+import { matchesDeviceSearch } from "./search.js";
 
 export const MAIN_MAC_ABSENCE_WINDOW = 6;
+
+export function mainAbsenceMinimumMisses(moreThan = MAIN_MAC_ABSENCE_WINDOW - 1) {
+  const threshold = Number(moreThan);
+  if (String(moreThan).trim() === "" || !Number.isSafeInteger(threshold) || threshold < 0 || threshold >= Number.MAX_SAFE_INTEGER) {
+    throw new RangeError("Введите целое число последовательных пропусков от 0.");
+  }
+  return threshold + 1;
+}
+
+export function mainAbsenceDeviceMatcher({ query, manufacturer, model, room, switchIp } = {}) {
+  const search = keyText(query);
+  const vendor = keyText(manufacturer);
+  const deviceModel = keyText(model);
+  const switchAddress = keyText(switchIp);
+  const exactSwitch = normalizeIp(switchAddress);
+  return (device) => (!search || matchesDeviceSearch(device, search))
+    && (!vendor || keyText(device.manufacturer || device.vendor).includes(vendor))
+    && (!deviceModel || keyText(device.model).includes(deviceModel))
+    && (!switchAddress || (exactSwitch
+      ? normalizeIp(device.switchIp) === exactSwitch : keyText(device.switchIp).includes(switchAddress)))
+    && (room === "assigned" ? hasKnownRoom(device) : room !== "unassigned" || !hasKnownRoom(device));
+}
 
 function distinctMainFiles(snapshots) {
   const seen = new Set();
@@ -39,16 +62,19 @@ const DEVICE_FIELDS = [
   "businessUnit", "city", "site", "floor", "ip", "switchIp", "switchPort", "authenticationTime",
 ];
 
-export async function mainMacAbsenceReport(snapshots, visitSnapshotChunks, { from, to, isCurrent = () => true, onProgress = () => {} } = {}) {
-  const windowSize = MAIN_MAC_ABSENCE_WINDOW;
+export async function mainMacAbsenceReport(snapshots, visitSnapshotChunks, {
+  from, to, moreThan = MAIN_MAC_ABSENCE_WINDOW - 1, isCurrent = () => true, onProgress = () => {},
+} = {}) {
+  const windowSize = mainAbsenceMinimumMisses(moreThan);
   const { start, end } = mainAbsencePeriod({ from, to });
   const timeline = distinctMainFiles(to ? snapshots.filter(({ createdAt }) => Date.parse(createdAt) <= end) : snapshots);
   const available = from ? timeline.filter(({ createdAt }) => Date.parse(createdAt) >= start).length : timeline.length;
   const sufficient = available >= windowSize && timeline.length > windowSize;
-  if (!sufficient) return { rows: [], available, unknown: [], sufficient };
+  if (!sufficient) return { rows: [], available, unknown: [], sufficient, minimumMisses: windowSize };
   const recent = new Set();
   const missing = new Map();
   const unknown = [];
+  let latestUnverifiedIndex = -1;
   let countedSnapshots = 0;
   for (let index = timeline.length - 1; index >= 0; index -= 1) {
     if (!isCurrent()) return null;
@@ -70,11 +96,15 @@ export async function mainMacAbsenceReport(snapshots, visitSnapshotChunks, { fro
             else {
               const details = {};
               for (const field of DEVICE_FIELDS) if (device[field] !== undefined) details[field] = device[field];
-              const next = timeline[index + 1];
+              const firstInPeriod = timeline.length - available;
+              const firstMissingIndex = Math.max(index + 1, firstInPeriod, latestUnverifiedIndex + 1);
+              const next = timeline[firstMissingIndex];
+              const streakIsLowerBound = latestUnverifiedIndex >= Math.max(index + 1, firstInPeriod);
               missing.set(mac, {
                 ...details, mac, snapshotId: snapshot.id, snapshotName: snapshot.name,
-                lastSeen: snapshot.createdAt, missingSnapshots: timeline.length - index - 1,
-                firstMissing: { id: next.id, name: next.name, createdAt: next.createdAt },
+                lastSeen: snapshot.createdAt, missingSnapshots: timeline.length - firstMissingIndex,
+                streakIsLowerBound,
+                firstMissing: streakIsLowerBound ? null : { id: next.id, name: next.name, createdAt: next.createdAt },
                 appearances: 1,
               });
             }
@@ -90,34 +120,39 @@ export async function mainMacAbsenceReport(snapshots, visitSnapshotChunks, { fro
     const expectedCount = snapshot.mainUniqueMacs != null && Number.isSafeInteger(count) ? count : null;
     if (!hasProvenance || (expectedCount !== null && expectedCount !== seen.size)) {
       unknown.push({ id: snapshot.id, name: snapshot.name, recent: recentSnapshot });
+      if (latestUnverifiedIndex < 0) latestUnverifiedIndex = index;
     }
   }
   const rows = unknown.some(({ recent }) => recent) ? [] : [...missing.values()]
     .sort((a, b) => b.missingSnapshots - a.missingSnapshots || a.mac.localeCompare(b.mac));
-  const unverified = new Set(unknown.map(({ id }) => id));
-  for (const row of rows) if (unverified.has(row.firstMissing.id)) row.firstMissing = null;
-  return { rows, available, unknown, sufficient };
+  return { rows, available, unknown, sufficient, minimumMisses: windowSize };
 }
 
-export function mainAbsenceExportSheets(rows, comments, { from = "", to = "", incompleteHistory = false } = {}) {
+export function mainAbsenceExportSheets(rows, comments, {
+  from = "", to = "", moreThan = MAIN_MAC_ABSENCE_WINDOW - 1, incompleteHistory = false, filters = {},
+} = {}) {
   return [
     {
       name: "Отсутствующие MAC",
-      headings: ["MAC", "Производитель", "Модель", "Тип", "IP", "Адрес", "Помещение", "Серийный номер", "Device ID", "SmartRoom ID", "Последний файл с MAC", "Дата последнего появления", "Первый файл без MAC", "Дата первого пропуска", "Файлов без MAC", "Наблюдений в файлах от сетевиков", "Комментарий"],
+      headings: ["MAC", "Производитель", "Модель", "Тип", "IP", "Адрес", "Помещение", "Серийный номер", "Device ID", "SmartRoom ID", "Последний файл с MAC", "Дата последнего появления", "Первый файл без MAC в периоде", "Дата первого пропуска", "Файлов без MAC подряд", "Наблюдений в файлах от сетевиков", "Комментарий", "IP коммутатора", "Число пропусков является нижней границей"],
       rows: (async function* () {
         for (const row of rows) yield [
           row.mac, row.manufacturer || row.vendor, row.model, row.deviceType, row.ip, row.address || row.physicalAddress,
           row.room, row.serial, row.deviceId, row.smartroomId, row.snapshotName || row.snapshotId, row.lastSeen,
           row.firstMissing?.name || row.firstMissing?.id, row.firstMissing?.createdAt,
-          incompleteHistory ? MAIN_MAC_ABSENCE_WINDOW : row.missingSnapshots,
-          row.appearances, comments.get(row.mac) || "",
+          row.missingSnapshots, row.appearances, comments.get(row.mac) || "",
+          row.switchIp, row.streakIsLowerBound ? "Да" : "Нет",
         ];
       })(),
     },
     {
       name: "Период",
-      headings: ["С даты включительно", "По дату включительно", "Минимум пропусков", "История неполная"],
-      rows: (async function* () { yield [from, to, MAIN_MAC_ABSENCE_WINDOW, incompleteHistory ? "Да" : "Нет"]; })(),
+      headings: ["С даты включительно", "По дату включительно", "Минимум пропусков подряд", "История неполная", "Поиск", "Производитель", "Модель", "IP коммутатора", "Помещение"],
+      rows: (async function* () {
+        yield [from, to, mainAbsenceMinimumMisses(moreThan), incompleteHistory ? "Да" : "Нет",
+          filters.query, filters.manufacturer, filters.model, filters.switchIp,
+          { assigned: "С помещением", unassigned: "Без помещения" }[filters.room] || "Все"];
+      })(),
     },
   ];
 }

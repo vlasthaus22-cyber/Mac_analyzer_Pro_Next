@@ -112,11 +112,11 @@ test("Dashboard exports keep the fleet timeline global and scope detail charts t
   }
 });
 
-test("analytics workbook streams complete counts and source-compatible top 50 models across pages", async () => {
+test("analytics workbook streams every ranked model and separates unique values from field coverage", async () => {
   const ranked = {
     vendor: Array.from({ length: 205 }, (_, index) => ({ value: `Vendor ${String(index).padStart(3, "0")}`, count: 205 - index })),
     model: Array.from({ length: 52 }, (_, index) => ({ value: `Model ${String(index).padStart(2, "0")}`, count: 100 - index })),
-    room: [...Array.from({ length: 57 }, (_, index) => ({ value: `Room ${String(index).padStart(2, "0")}`, count: 57 - index })), { value: "Без помещения", count: 900 }],
+    "occupancy-room": Array.from({ length: 57 }, (_, index) => ({ value: `Room ${String(index).padStart(2, "0")}`, count: 57 - index })),
     switch: Array.from({ length: 53 }, (_, index) => ({ value: `10.0.0.${index + 1}`, count: 53 - index })),
   };
   const calls = new Map();
@@ -159,15 +159,18 @@ test("analytics workbook streams complete counts and source-compatible top 50 mo
   assert.deepEqual(rows["Общая статистика"][9], ["Уникальных моделей", 52]);
   assert.equal(rows["Производители"].length, 205);
   assert.deepEqual(rows["Производители"][0], ["Vendor 000", 205, "20.5%"]);
-  assert.equal(rows["Модели"].length, 50);
+  assert.equal(rows["Модели"].length, 52);
   assert.deepEqual(rows["Модели"][0], ["Model 00", 100, "10.0%"]);
-  assert.deepEqual(rows["Модели"].at(-1), ["Model 49", 51, "5.1%"]);
+  assert.deepEqual(rows["Модели"].at(-1), ["Model 51", 49, "4.9%"]);
+  assert.deepEqual(rows["Заполненность полей"].slice(0, 2), [
+    ["Производитель", 900, "90.0%", 205], ["Модель", 850, "85.0%", 52],
+  ]);
   assert.equal(rows["Помещения"].length, 57);
   assert.equal(rows["Коммутаторы"].length, 53);
   assert.equal(rows["Заполненность полей"].length, 7);
   assert.ok(calls.get("vendor") > 1, "the complete vendor sheet must cross aggregate pages");
   assert.ok(calls.get("model") > 1, "the complete model sheet must cross aggregate pages");
-  assert.ok(calls.get("room") > 1, "the complete room sheet must cross aggregate pages");
+  assert.ok(calls.get("occupancy-room") > 1, "the complete room sheet must cross aggregate pages");
 });
 
 test("analytics XLSX rejects incomplete aggregate paging rather than exporting a partial workbook", async () => {

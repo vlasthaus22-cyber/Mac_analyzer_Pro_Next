@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mainAbsenceExportSheets, mainMacAbsenceReport } from "../src/core/main-mac-absence.js";
+import { mainAbsenceDeviceMatcher, mainAbsenceExportSheets, mainAbsenceMinimumMisses, mainMacAbsenceReport } from "../src/core/main-mac-absence.js";
 import { selectArchiveSnapshotIds } from "../src/core/portable-archive.js";
 import { Database } from "../src/data/database.js";
 import { detectMapping, inspectPortableArchiveHeader, readPortableArchiveEvents } from "../src/data/importer.js";
@@ -127,6 +127,45 @@ test("the selected date window excludes future observations and exports the last
   assert.equal(rows[0][12], "Main-1");
   assert.equal(rows[0][16], "Проверить порт");
   assert.deepEqual((await sheets[1].rows.next()).value.slice(0, 2), [period.from, period.to]);
+});
+
+test("custom absence thresholds count consecutive verified Main files within the selected period", async () => {
+  const snapshots = Array.from({ length: 20 }, (_, index) => ({
+    id: String(index),
+    createdAt: new Date(2026, 10, index + 1, 12).toISOString(),
+    mainUniqueMacs: index === 0 || index === 18 ? 1 : 0,
+  }));
+  const visit = async (id, accept) => accept(id === "0" || id === "18" ? [details] : []);
+  const options = { from: "2026-11-03", to: "2026-11-18", moreThan: 15 };
+  assert.equal(mainAbsenceMinimumMisses("15"), 16);
+  assert.throws(() => mainAbsenceMinimumMisses(""), /целое число/);
+  assert.throws(() => mainAbsenceMinimumMisses("15.5"), /целое число/);
+  const report = await mainMacAbsenceReport(snapshots, visit, options);
+  assert.equal(report.rows.length, 1);
+  assert.equal(report.rows[0].missingSnapshots, 16, "misses before the start date must not increase the count");
+  assert.equal(report.rows[0].lastSeen, snapshots[0].createdAt, "last observation may precede the selected period");
+  assert.equal(report.rows[0].firstMissing.id, "2");
+  assert.equal((await mainMacAbsenceReport(snapshots, visit, { ...options, from: "2026-11-04" })).rows.length, 0);
+  assert.equal((await mainMacAbsenceReport(snapshots, visit, { ...options, to: "2026-11-19" })).rows.length, 0, "presence later in the selected window breaks the streak");
+  const olderGap = snapshots.map((row) => row.id === "1" ? { ...row, mainUniqueMacs: undefined } : row);
+  const lowerBound = await mainMacAbsenceReport(olderGap, visit, { to: options.to, moreThan: 15 });
+  assert.equal(lowerBound.rows[0].streakIsLowerBound, true);
+  assert.equal(lowerBound.rows[0].missingSnapshots, 16);
+  assert.equal(lowerBound.rows[0].firstMissing, null);
+});
+
+test("MAC report filters combine device, switch and room criteria and document the exported selection", async () => {
+  const rows = [
+    { ...details, manufacturer: "Huawei", model: "T50", switchIp: "10.1.1.3", room: "" },
+    { ...details, mac: present, manufacturer: "Huawei", model: "T50", switchIp: "10.1.1.30", room: "" },
+    { ...details, mac: "02:00:00:00:00:09", manufacturer: "Huawei", model: "T50", switchIp: "10.1.1.3" },
+  ];
+  const filters = { query: "тестовый", manufacturer: "huawei", model: "t50", switchIp: "10.1.1.3", room: "unassigned" };
+  const result = rows.filter(mainAbsenceDeviceMatcher(filters));
+  assert.deepEqual(result.map(({ mac }) => mac), [gone]);
+  const sheets = mainAbsenceExportSheets(result, new Map(), { moreThan: 15, filters });
+  assert.equal((await sheets[0].rows.next()).value[17], "10.1.1.3");
+  assert.deepEqual((await sheets[1].rows.next()).value.slice(2), [16, "Нет", "тестовый", "huawei", "t50", "10.1.1.3", "Без помещения"]);
 });
 
 test("the persistent Main MAC counter and comments survive deleting a Final and merge additively from a backup", async () => {

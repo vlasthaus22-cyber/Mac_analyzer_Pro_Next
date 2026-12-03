@@ -1,12 +1,12 @@
 import { tsvQuote } from "./core/csv-cell.js";
 import { aggregateSnapshotHistory, buildAnalyticsPairFromChunks, buildSnapshotTotalSeries, collectPresenceTransitions, createUniqueAnalyticsDeviceFilter, defaultSnapshotSelection, releaseDashboardCurrentDevices, snapshotHistorySignature } from "./core/analytics.js";
-import { MAIN_MAC_ABSENCE_WINDOW, mainAbsenceExportSheets, mainMacAbsenceReport } from "./core/main-mac-absence.js";
+import { MAIN_MAC_ABSENCE_WINDOW, mainAbsenceDeviceMatcher, mainAbsenceExportSheets, mainMacAbsenceReport } from "./core/main-mac-absence.js";
 import { selectArchiveSnapshotIds } from "./core/portable-archive.js";
 import { createDashboardDeviceMatcher, dashboardFilterOptions, dashboardStatusForKpi } from "./core/dashboard-filter.js";
 import { buildDashboardFleetSeries } from "./core/dashboard-fleet.js";
 import { createSnapshotTimeCache } from "./core/snapshot-time-cache.js";
 import { resolveDashboardSnapshotPair } from "./core/dashboard-selection.js";
-import { createCollector as createDatasetAnalyticsCollector, chartsSvg, collectAnalyticsBuckets, collectClusterBuckets, collectTopologyBuckets, applyAnalyticsAggregateView, pyqtFieldCoverageChartItems, pyqtRoomDistributionChartItems, pyqtVendorShareChartItems, pyqtVendorTopChartItems, renderClusters, renderOverview, renderTopology, writeClustersCsv, writeTopologyHtml } from "./core/analytics-detail.js";
+import { ANALYTICS_DISTINCT_METRICS, createCollector as createDatasetAnalyticsCollector, chartsSvg, collectAnalyticsBuckets, collectClusterBuckets, collectTopologyBuckets, applyAnalyticsAggregateView, pyqtFieldCoverageChartItems, pyqtRoomDistributionChartItems, pyqtVendorShareChartItems, pyqtVendorTopChartItems, renderClusters, renderOverview, renderTopology, writeClustersCsv, writeTopologyHtml } from "./core/analytics-detail.js";
 import { batchStartPlan, batchMappingProblems, batchPairProblems, batchQueueProblems, compactSupportedBatchFiles, normalizeBatchPairing, pairBatchEntries, prepareBatchEntries, reassignBatchSource, runBatchQueue, unmatchedBatchEntries } from "./core/batch.js";
 import { batchSourceFileRelativePath } from "./core/batch-directory-handles.js";
 import { matchBatchFileMetadata } from "./core/batch-file-metadata.js";
@@ -5156,7 +5156,7 @@ async function showDashboardAggregateDialog(key, analytics) {
       field,
       analytics,
       queryId,
-      metric: field === "manufacturer" ? "vendor" : "occupancy-room",
+      metric: field === "manufacturer" ? "known-vendor" : "occupancy-room",
       limit: 100,
       pageCursors: [null],
       offset: 0,
@@ -5189,7 +5189,11 @@ async function loadDashboardAggregatePage(detail, pageIndex) {
   detail.total = result.total;
   detail.hasPrevious = pageIndex > 0;
   detail.hasNext = result.hasMore;
-  detail.items = result.rows.map(({ value, count }) => ({ label: value, value: count }));
+  detail.items = result.rows.map(({ value, count, data }) => ({
+    label: data?.label || value,
+    filterValue: detail.field === "room" && value.startsWith("location:") ? value : data?.label || value,
+    value: count,
+  }));
   detail.pageCursors[pageIndex + 1] = result.hasMore ? result.nextCursor : null;
   $("#detailsDialog [data-dialog-content]").innerHTML = dashboardAggregateDialogContent(detail.items, {
     field: detail.field,
@@ -5262,7 +5266,11 @@ function renderDashboardFilterOptions(devices = [], suppliedOptions = null) {
     const values = new Set(rows);
     if (selected && !values.has(selected)) values.add(selected);
     const ordered = [...values].sort((left, right) => left.localeCompare(right, "ru", { sensitivity: "base" }) || left.localeCompare(right));
-    return `<option value="">${allLabel}</option>${ordered.map((value) => `<option value="${escapeHtml(value)}"${value === selected ? " selected" : ""}>${escapeHtml(value)}${rows.includes(value) ? "" : " (нет в выбранном снимке объединения)"}</option>`).join("")}`;
+    return `<option value="">${allLabel}</option>${ordered.map((value) => {
+      const locationFilter = allLabel === "Все помещения" && value.startsWith("location:");
+      const label = locationFilter ? value.slice("location:".length).split("|").filter(Boolean).join(" · ") : value;
+      return `<option value="${escapeHtml(value)}"${value === selected ? " selected" : ""}>${escapeHtml(label)}${locationFilter || rows.includes(value) ? "" : " (нет в выбранном снимке объединения)"}</option>`;
+    }).join("")}`;
   };
   $("#analyticsDashboardManufacturer").innerHTML = renderOptions(options.manufacturers, filters.manufacturer, "Все производители");
   $("#analyticsDashboardRoom").innerHTML = renderOptions(options.rooms, filters.room, "Все помещения");
@@ -5371,8 +5379,8 @@ async function calculateAnalyticsDetails(analytics, revision, metadata, force) {
   const matchesDashboard = createDashboardDeviceMatcher(analytics.dashboardFilters || {});
   const datasetSnapshotId = analytics.current?.id || "";
   const datasetCacheSnapshotId = datasetSnapshotId;
-  const datasetCacheKey = `selected-final-dataset-v14:${JSON.stringify([datasetCacheSnapshotId, historyFilters, state.ipEnrichmentSettings.historicalAddress])}`;
-  const cachedDataset = force ? null : await database.loadAnalyticsCache(datasetCacheKey, historySignature, 14);
+  const datasetCacheKey = `selected-final-dataset-v15:${JSON.stringify([datasetCacheSnapshotId, historyFilters, state.ipEnrichmentSettings.historicalAddress])}`;
+  const cachedDataset = force ? null : await database.loadAnalyticsCache(datasetCacheKey, historySignature, 15);
   if (!state.analyticsRequests.isCurrent(revision)) return null;
   let dataset = cachedDataset?.snapshotId === datasetCacheSnapshotId ? cachedDataset.dataset : null;
   if (!dataset) {
@@ -5422,7 +5430,7 @@ async function calculateAnalyticsDetails(analytics, revision, metadata, force) {
     dataset = datasetCollector.finish();
     dataset.sourceRowCount = rowsProcessed;
     if (clusterQueryId) {
-      const metricNames = ["vendor", "model", "room", "smartroom", "switch", "occupancy-room", "unassigned-vendor", "unassigned-model"];
+      const metricNames = ["vendor", "model", "smartroom", "switch", "occupancy-room", "unassigned-vendor", "unassigned-model"];
       const [page, ...metricResults] = await Promise.all([
         database.analyticsAggregatePage(clusterQueryId, "cluster", { limit: 50 }),
         ...metricNames.map(async (metric) => ({ metric, rows: await database.analyticsAggregateTop(clusterQueryId, metric, 50) })),
@@ -5431,7 +5439,7 @@ async function calculateAnalyticsDetails(analytics, revision, metadata, force) {
       const tops = Object.fromEntries(metricResults.map(({ metric, rows }) => [metric, rows]));
       dataset.unassignedVendors = tops["unassigned-vendor"].map((row) => ({ label: row.data?.label || row.value, value: row.count }));
       dataset.unassignedModels = tops["unassigned-model"].map((row) => ({ label: row.data?.label || row.value, value: row.count }));
-      const countMetrics = ["known-vendor", "model", "room-identity", "smartroom", "switch", "occupancy-room"];
+      const countMetrics = ["known-vendor", "model", "room-identity", "smartroom", "switch", "occupancy-room", ...ANALYTICS_DISTINCT_METRICS];
       const counts = Object.fromEntries(await Promise.all(countMetrics.map(async (metric) => [metric, await database.analyticsAggregateCount(clusterQueryId, metric)])));
       dataset.clusters = {
         ...dataset.clusters,
@@ -5466,7 +5474,7 @@ async function calculateAnalyticsDetails(analytics, revision, metadata, force) {
       };
       stage("Сохранение рассчитанной сводки Dashboard…");
     }
-    if (datasetSnapshotId) await database.saveAnalyticsCache(datasetCacheKey, historySignature, { snapshotId: datasetCacheSnapshotId, dataset }, 14, {
+    if (datasetSnapshotId) await database.saveAnalyticsCache(datasetCacheKey, historySignature, { snapshotId: datasetCacheSnapshotId, dataset }, 15, {
       scope,
       onProgress: ({ phase }) => {
         const labels = {
@@ -5768,6 +5776,7 @@ async function renderAnalytics(force = false) {
       : "Сначала выполните обогащение.";
     $("#analyticsHistoryKpis").innerHTML = "";
     $("#datasetOverview").innerHTML = "";
+    $("#dashboardDistinctPanel").hidden = true;
     $("#changeTable").innerHTML = "";
     $("#analyticsLoadingStatus").hidden = true;
     return;
@@ -6069,7 +6078,7 @@ async function renderTemporalStatistics(force = false) {
     for (let index = 0; index < snapshots.length; index += 1) {
       const snapshot = snapshots[index];
       temporalStage(`Временная статистика: чтение снимок объединения ${index + 1} из ${snapshots.length}…`);
-      progress(index / snapshots.length * 92, `снимок объединения ${index + 1} из ${snapshots.length}`, "Статистика по времени");
+      if (force) progress(index / snapshots.length * 92, `снимок объединения ${index + 1} из ${snapshots.length}`, "Статистика по времени");
       await accumulator.startSnapshot(snapshot);
       if (revision !== state.temporalRevision) return;
       const chunkCount = Math.max(1, Number(snapshot.chunkCount) || Math.ceil(Number(snapshot.deviceCount || 0) / 500));
@@ -6079,7 +6088,7 @@ async function renderTemporalStatistics(force = false) {
         const chunkNumber = chunkIndex + 1;
         const percent = ((index + chunkNumber / chunkCount) / snapshots.length) * 92;
         const detail = `снимок объединения ${index + 1} из ${snapshots.length}, блок ${chunkNumber} из ${chunkCount}`;
-        progress(percent, detail, "Статистика по времени");
+        if (force) progress(percent, detail, "Статистика по времени");
         if (temporalLoading && !temporalLoading.hidden && temporalLoading.textContent.startsWith("Временная статистика:")) {
           temporalLoading.textContent = `Временная статистика: ${detail} сохранён…`;
         }
@@ -6103,7 +6112,7 @@ async function renderTemporalStatistics(force = false) {
     state.temporalStatistics = result;
     state.temporalStatisticsWindowSignature = windowSignature;
     paintTemporalStatistics(result);
-    finishProgress("Временная статистика рассчитана");
+    if (force) finishProgress("Временная статистика рассчитана");
   } finally {
     temporalStage("Временная статистика: очистка временных MAC-индексов…");
     await accumulator.cleanup(({ phase, removed }) => temporalStage(phase === "start"
@@ -6998,6 +7007,7 @@ function paintAnalyticsSummary(analytics) {
   displayedDashboard = analytics;
   paintHistoryBackfill(analytics);
   paintSelectedMainMacs(analytics);
+  $("#dashboardDistinctPanel").hidden = false;
   $("#datasetOverview").textContent = "Подробная сводка выбранного снимка рассчитывается…";
   for (const selector of ["#vendorRanking", "#modelRanking", "#churnRanking", "#roomOccupancyRanking", "#clusterSummary", "#changeTable", "#dashboardStatusRoster"]) {
     const host = $(selector);
@@ -7048,7 +7058,7 @@ function drawDashboardStatusCharts(analytics) {
     if (chart.key === "chart:vendors") $("#dashboardStatusVendorScope").textContent = chart.summary;
     const canvas = $(canvasByKey[chart.key]);
     if (chart.key === "chart:totals") drawFinalTotalsTrend(canvas, analytics.totals, analytics.snapshotDates);
-    else drawBars(canvas, chart.items, { horizontal: true, datasetLabel: chart.key === "chart:fields" ? "Изменений" : "Устройств" });
+    else drawBars(canvas, chart.items, { horizontal: true, maxBars: 10, datasetLabel: chart.key === "chart:fields" ? "Изменений" : "Устройств" });
   }
 }
 
@@ -7099,9 +7109,11 @@ function paintAnalyticsDetails(analytics) {
   drawFinalChangeTrend($("#presenceChart"), analytics.snapshotChanges, analytics.snapshotChangeDates);
   drawFinalTotalsTrend($("#totalChart"), analytics.totals, analytics.snapshotDates);
   const vendorShareItems = pyqtVendorShareChartItems(analytics.dataset);
+  const vendorChartColors = ["#187780", "#568f96", "#88afb1", "#426778", "#6f7f8e", "#acc4c4", "#284955", "#8d9ba4"];
   const vendorShareTotal = vendorShareItems.reduce((sum, item) => sum + item.value, 0);
   drawPie($("#pyqtVendorShareChart"), vendorShareItems, {
     datasetLabel: "Доля производителей",
+    colors: vendorChartColors,
     afterLabel: ({ dataIndex }) => {
       const item = vendorShareItems[dataIndex];
       return `${vendorShareTotal ? (item.value / vendorShareTotal * 100).toFixed(1) : "0.0"}%`;
@@ -7111,6 +7123,7 @@ function paintAnalyticsDetails(analytics) {
   const vendorTopTotal = vendorTopItems.reduce((sum, item) => sum + item.value, 0);
   drawPie($("#pyqtVendorTopChart"), vendorTopItems, {
     datasetLabel: "Топ-10 производителей",
+    colors: vendorChartColors,
     afterLabel: ({ dataIndex }) => {
       const item = vendorTopItems[dataIndex];
       return `${vendorTopTotal ? (item.value / vendorTopTotal * 100).toFixed(1) : "0.0"}%`;
@@ -7122,15 +7135,19 @@ function paintAnalyticsDetails(analytics) {
   drawBars($("#pyqtFieldCoverageChart"), fieldCoverageItems, {
     horizontal: true,
     maximum: 100,
-    datasetLabel: "Заполненность (%)",
+    datasetLabel: "Устройств с заполненным полем, %",
     afterLabel: ({ dataIndex }) => {
       const field = fieldCoverageItems[dataIndex];
-      return `${field.filled.toLocaleString("ru-RU")} / ${field.total.toLocaleString("ru-RU")} устройств`;
+      const summary = analytics.dataset.summary;
+      const distinct = field.label === "Производитель" ? summary.uniqueVendors : field.label === "Модель" ? summary.uniqueModels : undefined;
+      return distinct === undefined ? `${field.filled.toLocaleString("ru-RU")} / ${field.total.toLocaleString("ru-RU")} устройств`
+        : `Уникальных значений · ${distinct.toLocaleString("ru-RU")}`;
     },
   });
   renderRanked($("#vendorRanking"), analytics.dataset?.charts?.vendors || analytics.vendors, "Нет данных производителей");
-  $("#modelRanking").innerHTML = analytics.models.length
-    ? analytics.models.map((item) => `<button class="rank-row model-prefix-link" type="button" data-model-prefix-query="${escapeHtml(item.label)}"><span>${escapeHtml(item.label)}</span><strong>${Number(item.value).toLocaleString("ru-RU")}</strong></button>`).join("")
+  const selectedModels = analytics.dataset.charts.models;
+  $("#modelRanking").innerHTML = selectedModels.length
+    ? selectedModels.map((item) => `<button class="rank-row model-prefix-link" type="button" data-model-prefix-query="${escapeHtml(item.label)}"><span>${escapeHtml(item.label)}</span><strong>${Number(item.value).toLocaleString("ru-RU")}</strong></button>`).join("")
     : '<p class="empty">Нет данных моделей</p>';
   $("#modelRanking").onclick = (event) => {
     const button = event.target.closest("[data-model-prefix-query]");
@@ -7195,6 +7212,7 @@ function paintAnalyticsDetails(analytics) {
     if (state.analytics === analytics) return renderAnalyticsChangeCategories(analytics.comparison);
   }).catch(showError);
   applyDashboardWidgetVisibility();
+  $("#dashboardDistinctPanel").hidden = false;
   $("#datasetOverview").innerHTML = renderOverview(analytics.dataset);
   const occupancy = analytics.dataset.roomOccupancy;
   $("#roomOccupancyStatus").textContent = `Распределено ${occupancy.assignedDevices.toLocaleString("ru-RU")} из ${analytics.dataset.summary.devices.toLocaleString("ru-RU")} (${occupancy.assignedPercent.toFixed(1)}%) · без помещения ${occupancy.unassignedDevices.toLocaleString("ru-RU")} · помещений ${occupancy.uniqueRooms.toLocaleString("ru-RU")} · среднее ${occupancy.averageDevicesPerRoom.toFixed(1)} устройства на помещение`;
@@ -9945,15 +9963,22 @@ let mainAbsenceCache = null;
 async function openMainAbsenceDialog() {
   const scope = state.analyticsSnapshotScope;
   const dialog = $("#detailsDialog");
-  const title = "Отсутствуют более чем в пяти файлах от сетевиков";
-  showDialog(dialog, title, '<form class="toolbar" data-main-absence-period><label>С даты<input name="from" type="date"></label><label>По дату<input name="to" type="date"></label><button class="button primary" type="submit">Применить период</button></form><p class="muted">Отчёт ищет MAC, которых нет как минимум в шести последовательных файлах от сетевиков. Более ранние снимки помогают найти последнее появление.</p><div data-main-absence-result></div>');
+  showDialog(dialog, "Отсутствие в файлах от сетевиков", `
+    <form class="toolbar main-absence-toolbar" data-main-absence-period>
+      <label>С даты<input name="from" type="date"></label>
+      <label>По дату<input name="to" type="date"></label>
+      <label>Пропусков подряд больше<input name="moreThan" type="number" min="0" step="1" value="${MAIN_MAC_ABSENCE_WINDOW - 1}" required></label>
+      <button class="button primary" type="submit">Рассчитать</button>
+    </form>
+    <p class="muted">Отчёт показывает, кого не было подряд к концу выбранного периода. Пропуски считаются внутри периода. Если даты пустые, берётся вся доступная история.</p>
+    <div data-main-absence-result aria-live="polite"></div>`);
   const form = dialog.querySelector("[data-main-absence-period]");
   const target = dialog.querySelector("[data-main-absence-result]");
   let generation = 0;
   const load = async () => {
     const revision = ++generation;
     const current = () => dialog.open && state.analyticsSnapshotScope === scope && form.isConnected && revision === generation;
-    const period = { from: form.elements.from.value, to: form.elements.to.value };
+    const period = { from: form.elements.from.value, to: form.elements.to.value, moreThan: form.elements.moreThan.value };
     const signature = JSON.stringify(period);
     target.innerHTML = '<p data-main-absence-progress role="status">Проверяю файлы от сетевиков…</p>';
     const progressElement = target.firstElementChild;
@@ -9980,12 +10005,27 @@ function renderMainAbsenceReport(target, report, scope, period, comments) {
   const incompleteRecent = report.unknown.filter(({ recent }) => recent);
   if (!report.sufficient || incompleteRecent.length) {
     target.textContent = incompleteRecent.length
-    ? `Для ${incompleteRecent.length} из последних шести файлов состав MAC не подтверждён. Подтяните архивы с исходными данными.`
-    : `Доступно файлов · ${report.available}. Для отчёта нужны шесть последних файлов и хотя бы один более ранний. Можно подтянуть архивы.`;
+      ? `Не подтверждён состав MAC для ${incompleteRecent.length} из последних ${report.minimumMisses} файлов. Подтяните архивы с исходными данными.`
+      : `Доступно файлов · ${report.available}. Для этого порога нужны ${report.minimumMisses} файлов в периоде и хотя бы один более ранний файл с наблюдением.`;
     return;
   }
-  target.innerHTML = `<p data-main-absence-total></p>${report.unknown.length ? '<p class="notice">Часть более ранних снимков без подтверждённого состава Main. Даты последних появлений указаны по подтверждённым данным.</p>' : ""}<div class="toolbar"><label>Поиск<input type="search" data-main-absence-search placeholder="MAC, модель, IP, адрес, помещение"></label><button type="button" class="button secondary" data-main-absence-export>Выгрузить XLSX</button></div><div class="table-scroll"><table class="data-table"><thead><tr><th>MAC</th><th>Устройство</th><th>IP устройства</th><th>Адрес</th><th>Помещение</th><th>Последний файл с MAC</th><th>Первый файл без MAC</th><th>${report.unknown.length ? "Подтверждённый минимум" : "Нет подряд"}</th><th>Наблюдений в файлах</th><th>Комментарий</th></tr></thead><tbody data-main-absence-rows></tbody></table></div><div class="action-row"><button type="button" class="button secondary" data-main-absence-prev>Назад</button><button type="button" class="button secondary" data-main-absence-next>Дальше</button></div>`;
-  const search = target.querySelector("[data-main-absence-search]");
+  target.innerHTML = `
+    ${report.unknown.length ? '<p class="notice">Есть файлы с неподтверждённым составом. Знак ≥ показывает подтверждённый минимум пропусков.</p>' : ""}
+    <form class="toolbar main-absence-toolbar" data-main-absence-filters>
+      <label>Поиск<input name="query" type="search" data-main-absence-search placeholder="MAC, модель, IP, адрес, помещение"></label>
+      <label>Производитель<input name="manufacturer" type="search"></label>
+      <label>Модель<input name="model" type="search"></label>
+      <label>IP коммутатора<input name="switchIp" type="search"></label>
+      <label>Помещение<select name="room"><option value="">Все</option><option value="assigned">С помещением</option><option value="unassigned">Без помещения</option></select></label>
+      <button type="reset" class="button secondary">Сбросить фильтры</button>
+    </form>
+    <div class="action-row"><p data-main-absence-total></p><button type="button" class="button secondary" data-main-absence-export>Выгрузить XLSX</button></div>
+    <div class="table-scroll"><table class="data-table">
+      <thead><tr><th>MAC</th><th>Устройство</th><th>IP устройства</th><th>IP коммутатора</th><th>Адрес</th><th>Помещение</th><th>Последний файл с MAC</th><th>Первый пропуск в периоде</th><th>Нет подряд</th><th>Наблюдений</th><th>Комментарий</th></tr></thead>
+      <tbody data-main-absence-rows></tbody></table></div>
+    <div class="action-row"><button type="button" class="button secondary" data-main-absence-prev>Назад</button><button type="button" class="button secondary" data-main-absence-next>Дальше</button></div>`;
+  const filtersForm = target.querySelector("[data-main-absence-filters]");
+  const filters = () => Object.fromEntries(new globalThis.FormData(filtersForm));
   const rows = target.querySelector("[data-main-absence-rows]");
   const previous = target.querySelector("[data-main-absence-prev]");
   const next = target.querySelector("[data-main-absence-next]");
@@ -9995,27 +10035,29 @@ function renderMainAbsenceReport(target, report, scope, period, comments) {
   let matches = report.rows;
   const paint = () => {
     const selected = matches.slice(offset, offset + pageSize);
-    target.querySelector("[data-main-absence-total]").textContent = `Отсутствуют более чем в пяти файлах от сетевиков · ${report.rows.length.toLocaleString("ru-RU")}. ${selected.length ? `Показано ${offset + 1}–${offset + selected.length} из ${matches.length.toLocaleString("ru-RU")}.` : "Устройств нет."}`;
+    target.querySelector("[data-main-absence-total]").textContent = `Нет в ${report.minimumMisses.toLocaleString("ru-RU")} и более файлах подряд · ${report.rows.length.toLocaleString("ru-RU")}. ${selected.length ? `Показано ${offset + 1}–${offset + selected.length} из ${matches.length.toLocaleString("ru-RU")}.` : "По фильтрам устройств нет."}`;
     rows.innerHTML = selected.map((device, position) => {
       const description = [device.manufacturer || device.vendor, device.model, device.deviceType].filter(Boolean).join(" · ");
       const seenAt = device.lastSeen ? new Date(device.lastSeen).toLocaleString("ru-RU") : "—";
       const missedAt = device.firstMissing?.createdAt ? new Date(device.firstMissing.createdAt).toLocaleString("ru-RU") : "—";
-      return `<tr><td><button class="link-button" type="button" data-main-absence-detail="${offset + position}" aria-expanded="false">${escapeHtml(device.mac)}</button></td><td>${escapeHtml(description || "—")}</td><td>${escapeHtml(device.ip || "—")}</td><td class="churn-location">${escapeHtml(device.address || device.physicalAddress || "—")}</td><td>${escapeHtml(device.room || "—")}</td><td>${escapeHtml(seenAt)}<br>${escapeHtml(device.snapshotName || "")}</td><td>${escapeHtml(missedAt)}<br>${escapeHtml(device.firstMissing?.name || "")}</td><td>${report.unknown.length ? MAIN_MAC_ABSENCE_WINDOW : device.missingSnapshots}</td><td>${device.appearances}</td><td data-main-absence-comment>${escapeHtml(comments.get(device.mac) || "—")}</td></tr><tr hidden><td colspan="10"></td></tr>`;
+      return `<tr><td><button class="link-button" type="button" data-main-absence-detail="${offset + position}" aria-expanded="false">${escapeHtml(device.mac)}</button></td><td>${escapeHtml(description || "—")}</td><td>${escapeHtml(device.ip || "—")}</td><td>${escapeHtml(device.switchIp || "—")}</td><td class="churn-location">${escapeHtml(device.address || device.physicalAddress || "—")}</td><td>${escapeHtml(device.room || "—")}</td><td>${escapeHtml(seenAt)}<br>${escapeHtml(device.snapshotName || "")}</td><td>${escapeHtml(missedAt)}<br>${escapeHtml(device.firstMissing?.name || "")}</td><td>${device.streakIsLowerBound ? "≥ " : ""}${device.missingSnapshots}</td><td>${device.appearances}</td><td data-main-absence-comment>${escapeHtml(comments.get(device.mac) || "—")}</td></tr><tr hidden><td colspan="11"></td></tr>`;
     }).join("");
     previous.disabled = offset === 0;
     next.disabled = offset + pageSize >= matches.length;
     exportButton.disabled = !matches.length;
   };
-  search.addEventListener("input", () => {
+  const refine = () => {
     offset = 0;
-    const query = search.value.trim();
-    matches = query ? report.rows.filter((device) => matchesDeviceSearch(device, query)) : report.rows;
+    matches = report.rows.filter(mainAbsenceDeviceMatcher(filters()));
     paint();
-  });
+  };
+  filtersForm.addEventListener("input", refine);
+  filtersForm.addEventListener("submit", (event) => event.preventDefault());
+  filtersForm.addEventListener("reset", () => globalThis.setTimeout(refine, 0));
   previous.addEventListener("click", () => { offset -= pageSize; paint(); });
   next.addEventListener("click", () => { offset += pageSize; paint(); });
   exportButton.addEventListener("click", () => (async () => {
-    const sheets = mainAbsenceExportSheets(matches, new Map(comments), { ...period, incompleteHistory: report.unknown.length > 0 });
+    const sheets = mainAbsenceExportSheets(matches, new Map(comments), { ...period, filters: filters(), incompleteHistory: report.unknown.length > 0 });
     await downloadReadableStream(`absent-main-mac-${period.to || new Date().toISOString().slice(0, 10)}.xlsx`, createXlsxWorkbookStream(sheets),
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Отчёт по отсутствующим MAC");
   })().catch(showError));
@@ -10818,7 +10860,7 @@ function selectDashboardSettingsTab(index, focus = false) {
 
 async function exportAnalyticsDashboardPng() {
   const model = buildAnalyticsDashboardExportModel(state.analytics, state.analyticsDashboardSettings);
-  const { kpis, charts } = model;
+  const { kpis, charts, distinctValues } = model;
   const canvas = document.createElement("canvas");
   canvas.width = model.width;
   canvas.height = model.height;
@@ -10859,7 +10901,19 @@ async function exportAnalyticsDashboardPng() {
   });
   const chartRows = Math.ceil(charts.length / 2);
   const chartGap = 35;
-  const chartTop = 300;
+  if (distinctValues.length) {
+    const columnWidth = 1840 / distinctValues.length;
+    for (const [index, { label, value }] of distinctValues.entries()) {
+      const x = 80 + columnWidth * index;
+      context.fillStyle = colors.muted;
+      context.font = "14px Segoe UI, sans-serif";
+      context.fillText(label, x + 12, 290, columnWidth - 24);
+      context.fillStyle = colors.text;
+      context.font = "700 20px Segoe UI, sans-serif";
+      context.fillText(formatDashboardExportKpiValue(value), x + 12, 317, columnWidth - 24);
+    }
+  }
+  const chartTop = distinctValues.length ? 343 : 300;
   const chartBottom = 40;
   const chartHeight = Math.min(405, (model.height - chartTop - chartBottom - chartGap * Math.max(0, chartRows - 1)) / Math.max(1, chartRows));
   charts.forEach((chart, index) => {

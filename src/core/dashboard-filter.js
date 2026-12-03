@@ -1,4 +1,4 @@
-import { keyText, normalizeMac, text } from "./normalize.js";
+import { keyText, normalizeMac, physicalLocationKey, text } from "./normalize.js";
 import { visitDeviceMacAddresses } from "./identity.js";
 
 export const DASHBOARD_STATUS_FILTERS = Object.freeze(["all", "changed", "missing", "unchanged"]);
@@ -19,6 +19,11 @@ function deviceManufacturer(device = {}) {
   return text(device.manufacturer) || text(device.vendor);
 }
 
+export function dashboardRoomLocationKey(device) {
+  const address = device.fieldSources?.address === "Historical switch IP mapping" ? device.physicalAddress : device.address || device.physicalAddress;
+  return physicalLocationKey({ ...device, address });
+}
+
 export function normalizeDashboardFilters(value = {}) {
   const status = DASHBOARD_STATUS_FILTERS.includes(value?.status) ? value.status : "all";
   return {
@@ -34,7 +39,7 @@ function matchesNormalizedDashboardFilters(device = {}, filters) {
   const manufacturer = deviceManufacturer(device);
   const room = text(device.room);
   if (filters.manufacturer && keyText(manufacturer) !== keyText(filters.manufacturer)) return false;
-  if (filters.room && keyText(room) !== keyText(filters.room)) return false;
+  if (filters.room && (filters.room.startsWith("location:") ? dashboardRoomLocationKey(device) !== filters.room : keyText(room) !== keyText(filters.room))) return false;
   if (!filters.query) return true;
   const needle = keyText(filters.query);
   const compactMac = normalizeMac(filters.query);
