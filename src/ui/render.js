@@ -864,6 +864,7 @@ export function unassignedDevicesContent({ devices = [], count = devices.length,
     ? `<div class="action-row"><span class="muted">Страница ${Number(page).toLocaleString("ru-RU")} из ${Number(pageCount).toLocaleString("ru-RU")} · показано ${devices.length.toLocaleString("ru-RU")} из ${Number(count).toLocaleString("ru-RU")}</span><button class="button secondary" type="button" data-unassigned-device-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>Назад</button><button class="button secondary" type="button" data-unassigned-device-page="${page + 1}" ${page >= pageCount ? "disabled" : ""}>Дальше</button></div>`
     : "";
   return `<p class="detail-count">Устройств без помещения: <strong>${Number(count).toLocaleString("ru-RU")}</strong></p>
+    <div class="action-row"><button class="button secondary" type="button" data-unassigned-device-export ${count ? "" : "disabled"}>Скачать XLSX</button></div>
     <div class="detail-grid">${ranking("Производители", vendors)}${ranking("Модели", models)}</div>
     <h3>Список устройств</h3>${devices.length ? deviceTable(devices, { wrapAddresses: true }) : '<p class="empty">Устройств без помещения нет.</p>'}${pagination}`;
 }

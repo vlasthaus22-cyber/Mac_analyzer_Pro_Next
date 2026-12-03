@@ -1,6 +1,19 @@
 import { normalizeMac } from "./normalize.js";
 
-export const MAIN_MAC_ABSENCE_WINDOW = 5;
+export const MAIN_MAC_ABSENCE_WINDOW = 6;
+
+function distinctMainFiles(snapshots) {
+  const seen = new Set();
+  return snapshots.filter((snapshot) => {
+    let main;
+    try { main = JSON.parse(snapshot.sourceKey || "{}").sources?.find(({ role }) => role === "main"); } catch { /* Older snapshots use opaque identifiers. */ }
+    if (!main?.sha256) return true;
+    const key = JSON.stringify([main.name, main.lastModified, main.sha256]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
 
 export function observeMainMacs(device, add) {
   const inMain = device.source === "Main" || device.sources?.includes("Main");
@@ -29,7 +42,7 @@ const DEVICE_FIELDS = [
 export async function mainMacAbsenceReport(snapshots, visitSnapshotChunks, { from, to, isCurrent = () => true, onProgress = () => {} } = {}) {
   const windowSize = MAIN_MAC_ABSENCE_WINDOW;
   const { start, end } = mainAbsencePeriod({ from, to });
-  const timeline = to ? snapshots.filter(({ createdAt }) => Date.parse(createdAt) <= end) : snapshots;
+  const timeline = distinctMainFiles(to ? snapshots.filter(({ createdAt }) => Date.parse(createdAt) <= end) : snapshots);
   const available = from ? timeline.filter(({ createdAt }) => Date.parse(createdAt) >= start).length : timeline.length;
   const sufficient = available >= windowSize && timeline.length > windowSize;
   if (!sufficient) return { rows: [], available, unknown: [], sufficient };
@@ -90,7 +103,7 @@ export function mainAbsenceExportSheets(rows, comments, { from = "", to = "", in
   return [
     {
       name: "Отсутствующие MAC",
-      headings: ["MAC", "Производитель", "Модель", "Тип", "IP", "Адрес", "Помещение", "Серийный номер", "Device ID", "SmartRoom ID", "Последний Main", "Дата последнего Main", "Первый пропуск Main", "Дата первого пропуска", "Снимков без MAC", "Наблюдений в Main", "Комментарий"],
+      headings: ["MAC", "Производитель", "Модель", "Тип", "IP", "Адрес", "Помещение", "Серийный номер", "Device ID", "SmartRoom ID", "Последний файл с MAC", "Дата последнего появления", "Первый файл без MAC", "Дата первого пропуска", "Файлов без MAC", "Наблюдений в файлах от сетевиков", "Комментарий"],
       rows: (async function* () {
         for (const row of rows) yield [
           row.mac, row.manufacturer || row.vendor, row.model, row.deviceType, row.ip, row.address || row.physicalAddress,

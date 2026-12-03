@@ -3,7 +3,7 @@ import { createDashboardDeviceMatcher, normalizeDashboardFilters } from "../core
 import { normalizeMacPrefix } from "../core/model-knowledge.js";
 import { historyConfidenceFromOccurrences } from "../core/history-confidence.js";
 import { exactMacSearchQuery, matchesDeviceSearch } from "../core/search.js";
-import { applyIpMapping, createIpMappingAccumulator, normalizeIpEnrichmentSettings, normalizeIpMappings } from "../core/ip-mapping.js";
+import { applyIpMapping, createIpMappingAccumulator, CURRENT_SWITCH_ADDRESS_SOURCE, normalizeIpEnrichmentSettings, normalizeIpMappings } from "../core/ip-mapping.js";
 import { isCriticalHistoryChange, normalizeChangeType } from "../core/change-categories.js";
 import { MAX_PORTABLE_ARCHIVE_BYTES } from "./data-directory.js";
 import { createBase64FileView } from "./base64-file.js";
@@ -59,11 +59,12 @@ const INDEXED_DB_KEY_READ_BATCH_SIZE = 250;
 const SNAPSHOT_TIME_LOOKUP_MAX_IDS = 500;
 const ARCHIVE_PAGE_SIZE = 128;
 const MAIN_MAC_BUCKET_PREFIX = "mainMacLedger:bucket:";
+const SMARTROOM_MAC_BUCKET_PREFIX = "smartroomMacLedger:bucket:";
 const MAIN_MAC_TOTAL_KEY = "mainMacLedger:total";
 const MAIN_MAC_COMMENT_PREFIX = "mainMacComment:";
 
-function collectMainMacBucket(buckets, mac) {
-  const key = MAIN_MAC_BUCKET_PREFIX + mac.slice(-2);
+function collectMainMacBucket(buckets, mac, prefix = MAIN_MAC_BUCKET_PREFIX) {
+  const key = prefix + mac.slice(-2);
   if (!buckets.has(key)) buckets.set(key, new Set());
   buckets.get(key).add(mac);
 }
@@ -72,7 +73,7 @@ function mainMacLedgerMarker(snapshot) {
   return `mainMacLedger:final:${snapshot.id}:${Number(snapshot.dataRevision || 0)}`;
 }
 
-async function mergeMainMacBuckets(store, buckets) {
+async function mergeMainMacBuckets(store, buckets, totalKey = MAIN_MAC_TOTAL_KEY) {
   const changes = await Promise.all([...buckets].map(async ([key, additions]) => {
     const saved = await requestResult(store.get(key));
     const existing = new Set(saved?.value || []);
@@ -82,18 +83,18 @@ async function mergeMainMacBuckets(store, buckets) {
     return existing.size - before;
   }));
   const added = changes.reduce((total, count) => total + count, 0);
-  if (!added) return;
-  const total = await requestResult(store.get(MAIN_MAC_TOTAL_KEY));
-  store.put({ key: MAIN_MAC_TOTAL_KEY, value: Number(total?.value || 0) + added });
+  if (!added || !totalKey) return;
+  const total = await requestResult(store.get(totalKey));
+  store.put({ key: totalKey, value: Number(total?.value || 0) + added });
 }
 
-function archivedMainMacBuckets(records) {
+function archivedMainMacBuckets(records, prefix = MAIN_MAC_BUCKET_PREFIX) {
   const buckets = new Map();
   for (const item of records) {
-    if (!item?.key?.startsWith(MAIN_MAC_BUCKET_PREFIX) || !Array.isArray(item.value)) continue;
+    if (!item?.key?.startsWith(prefix) || !Array.isArray(item.value)) continue;
     for (const value of item.value) {
       const mac = normalizeMac(value);
-      if (mac) collectMainMacBucket(buckets, mac);
+      if (mac) collectMainMacBucket(buckets, mac, prefix);
     }
   }
   return buckets;
@@ -3564,7 +3565,7 @@ export class Database {
     };
   }
 
-  async analyticsAggregateValuePage(queryId, metric, { after = null, before = null, prefix = "", limit = 50 } = {}) {
+  async analyticsAggregateValuePage(queryId, metric, { after = null, before = null, prefix = "", limit = 50, offset = 0 } = {}) {
     const pageSize = Math.max(1, Math.min(500, Math.floor(Number(limit) || 50)));
     const db = await this.open();
     const tx = db.transaction("legacyObservationQueryScratch", "readonly");
@@ -3581,10 +3582,16 @@ export class Database {
     countRequest.onsuccess = () => { total = countRequest.result; };
     const rows = [];
     let hasMore = false;
+    let remainingOffset = Math.max(0, Math.min(0xffffffff, Math.floor(Number(offset) || 0)));
     const request = store.openCursor(range, backwards ? "prev" : "next");
     request.onsuccess = () => {
       const cursor = request.result;
       if (!cursor) return;
+      if (remainingOffset) {
+        cursor.advance(remainingOffset);
+        remainingOffset = 0;
+        return;
+      }
       if (rows.length >= pageSize) {
         hasMore = true;
         return;
@@ -4150,6 +4157,104 @@ export class Database {
     return metadata;
   }
 
+  async buildMainOnlyExportIndex(queryId, snapshots, sources = new Map(), onProgress = () => {}) {
+    const db = await this.open();
+    const write = async (rows, excluded) => {
+      const tx = db.transaction("legacyObservationQueryScratch", "readwrite");
+      const done = transactionDone(tx);
+      const store = tx.objectStore("legacyObservationQueryScratch");
+      const updatedAt = Date.now();
+      store.put({ queryId, metric: "", value: "lease", updatedAt });
+      for (const mac of excluded) {
+        store.put({ queryId, metric: "smartroom", value: mac, updatedAt });
+        store.delete([queryId, "main", mac]);
+        rows.delete(mac);
+      }
+      for (const [mac, data] of rows) {
+        const smartroom = store.getKey([queryId, "smartroom", mac]);
+        const main = store.getKey([queryId, "main", mac]);
+        main.onsuccess = () => {
+          if (smartroom.result === undefined && main.result === undefined) store.put({ queryId, metric: "main", value: mac, count: 1, data, updatedAt });
+        };
+      }
+      await done;
+    };
+    for (let bucket = 0; bucket < 256; bucket++) {
+      const saved = await this.getSetting(SMARTROOM_MAC_BUCKET_PREFIX + bucket.toString(16).padStart(2, "0").toUpperCase(), []);
+      for (let start = 0; start < saved.length; start += CHUNK_SIZE) {
+        await write(new Map(), new Set(saved.slice(start, start + CHUNK_SIZE)));
+      }
+    }
+    const ordered = [...snapshots].sort(compareSnapshotHistoryMetadata).reverse();
+    for (const [position, snapshot] of ordered.entries()) {
+      const { metadata, readChunk } = await this.#snapshotChunkReader(snapshot.id, sources.get(snapshot.id) || null);
+      const evidence = metadata.smartroomMacEvidence;
+      if (typeof evidence === "string") {
+        for (let start = 0; start < evidence.length; start += CHUNK_SIZE * 12) {
+          const macs = new Set();
+          for (let index = start; index < Math.min(evidence.length, start + CHUNK_SIZE * 12); index += 12) {
+            const mac = normalizeMac(evidence.slice(index, index + 12));
+            if (mac) macs.add(mac);
+          }
+          await write(new Map(), macs);
+        }
+      }
+      const { deviceCount, chunkCount } = snapshotChunkLayout(metadata);
+      for (let index = 0; index < chunkCount; index++) {
+        const chunk = checkedSnapshotChunk(await readChunk(index), index, deviceCount);
+        const rows = new Map();
+        const excluded = new Set();
+        for (const device of chunk) {
+          if (evidence === undefined && (device.source === "SmartRoom" || device.sources?.includes("SmartRoom"))) {
+            const mac = normalizeMac(device.mac);
+            if (mac) excluded.add(mac);
+          }
+          observeMainMacs(device, (mac) => rows.set(mac, {
+            ...device, mac, mainSnapshot: metadata.name, mainObservedAt: metadata.createdAt,
+          }));
+        }
+        if (rows.size || excluded.size) await write(rows, excluded);
+      }
+      onProgress(position + 1, ordered.length);
+    }
+    const snapshotIds = new Set(ordered.map(({ id }) => id));
+    for await (const devices of this.iterateInventoryPages({ pageSize: CHUNK_SIZE })) {
+      const rows = new Map();
+      const excluded = new Set();
+      for (const device of devices) {
+        if (snapshotIds.has(device.snapshotId)) continue;
+        if (device.source === "SmartRoom" || device.sources?.includes("SmartRoom")) {
+          const mac = normalizeMac(device.mac);
+          if (mac) excluded.add(mac);
+        }
+        observeMainMacs(device, (mac) => rows.set(mac, { ...device, mac, mainObservedAt: device.lastSeen }));
+      }
+      if (rows.size || excluded.size) await write(rows, excluded);
+    }
+    return this.analyticsAggregateCount(queryId, "main");
+  }
+
+  async *iterateMainOnlyExportDevices(queryId) {
+    const db = await this.open();
+    let after = "";
+    while (true) {
+      const tx = db.transaction("legacyObservationQueryScratch", "readonly");
+      const range = IDBKeyRange.bound([queryId, "main", after], [queryId, "main", "\uffff"], true);
+      const page = [];
+      const request = tx.objectStore("legacyObservationQueryScratch").openCursor(range);
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        page.push(cursor.value);
+        if (page.length < CHUNK_SIZE) cursor.continue();
+      };
+      await transactionDone(tx);
+      for (const row of page) yield row.data;
+      if (page.length < CHUNK_SIZE) return;
+      after = page.at(-1).value;
+    }
+  }
+
   async #snapshotChunkReader(id, archived = this.#analyticsArchiveSources.get(String(id))) {
     if (archived) {
       const { archiveId, metadata } = archived;
@@ -4439,29 +4544,37 @@ export class Database {
     return { devices, total: seen.size, page: selectedPage, pageCount };
   }
 
+  async *iterateSnapshotUnassignedDevices(id, { filters = {}, positionMask = null, positionValue = 1 } = {}) {
+    const matchesFilters = createDashboardDeviceMatcher(filters);
+    const uniqueDevice = createUniqueAnalyticsDeviceFilter();
+    const { metadata, readChunk } = await this.#snapshotChunkReader(id);
+    const { deviceCount, chunkCount } = snapshotChunkLayout(metadata);
+    let position = 0;
+    for (let index = 0; index < chunkCount; index++) {
+      for (const device of checkedSnapshotChunk(await readChunk(index), index, deviceCount)) {
+        const selected = !positionMask || positionMask[position] === positionValue;
+        position++;
+        if (selected && matchesFilters(device) && uniqueDevice(device) && !hasKnownRoom(device)) yield device;
+      }
+    }
+  }
+
   async loadSnapshotUnassignedRoomPage(id, { page = 1, limit = 50, filters = {}, positionMask = null, positionValue = 1 } = {}) {
     const pageSize = Math.max(1, Math.min(100, Math.floor(Number(limit) || 50)));
     const selectedPage = Math.max(1, Math.floor(Number(page) || 1));
     const offset = (selectedPage - 1) * pageSize;
-    const matchesFilters = createDashboardDeviceMatcher(filters);
     const devices = [];
     let total = 0;
-    let position = 0;
     const vendors = new Map();
     const models = new Map();
-    const uniqueDevice = createUniqueAnalyticsDeviceFilter();
-    await this.forEachSnapshotChunk(id, (chunk) => {
-      for (const device of chunk) {
-        const currentPosition = position++;
-        if ((positionMask && positionMask[currentPosition] !== positionValue) || !matchesFilters(device) || !uniqueDevice(device) || hasKnownRoom(device)) continue;
-        const vendor = text(device.manufacturer) || text(device.vendor) || "Unknown";
-        const model = text(device.model) || "Unknown";
-        vendors.set(vendor, (vendors.get(vendor) || 0) + 1);
-        models.set(model, (models.get(model) || 0) + 1);
-        total += 1;
-        if (total > offset && devices.length < pageSize) devices.push(device);
-      }
-    });
+    for await (const device of this.iterateSnapshotUnassignedDevices(id, { filters, positionMask, positionValue })) {
+      const vendor = text(device.manufacturer) || text(device.vendor) || "Unknown";
+      const model = text(device.model) || "Unknown";
+      vendors.set(vendor, (vendors.get(vendor) || 0) + 1);
+      models.set(model, (models.get(model) || 0) + 1);
+      total += 1;
+      if (total > offset && devices.length < pageSize) devices.push(device);
+    }
     const pageCount = Math.max(1, Math.ceil(total / pageSize));
     const boundedPage = Math.min(selectedPage, pageCount);
     if (boundedPage !== selectedPage) return this.loadSnapshotUnassignedRoomPage(id, { page: boundedPage, limit: pageSize, filters, positionMask, positionValue });
@@ -4635,6 +4748,31 @@ export class Database {
       }
       throw error;
     }
+  }
+
+  async loadSnapshotRoomCoveragePage(id, { queryId, roomKey, page = 1, limit = 100 }) {
+    const pageSize = Math.max(1, Math.min(100, Math.floor(Number(limit) || 100)));
+    const currentPage = Math.max(1, Math.floor(Number(page) || 1));
+    const records = await this.analyticsAggregateValuePage(queryId, "room-change-roster", {
+      prefix: JSON.stringify(roomKey) + ":", offset: (currentPage - 1) * pageSize, limit: pageSize,
+    });
+    const pageCount = Math.max(1, Math.ceil(records.total / pageSize));
+    if (currentPage > pageCount) return this.loadSnapshotRoomCoveragePage(id, { queryId, roomKey, page: pageCount, limit });
+    const { metadata, readChunk } = await this.#snapshotChunkReader(id);
+    const { deviceCount } = snapshotChunkLayout(metadata);
+    let chunkIndex = -1;
+    let devices = [];
+    const pageDevices = [];
+    for (const { data: position } of records.rows) {
+      if (!Number.isSafeInteger(position) || position < 0 || position >= deviceCount) throw snapshotIntegrityError("Неверная позиция устройства в составе помещения");
+      const index = Math.floor(position / CHUNK_SIZE);
+      if (index !== chunkIndex) {
+        devices = checkedSnapshotChunk(await readChunk(index), index, deviceCount);
+        chunkIndex = index;
+      }
+      pageDevices.push(devices[position % CHUNK_SIZE]);
+    }
+    return { devices: pageDevices, total: records.total, page: currentPage, pageCount };
   }
 
   async loadSnapshot(id) {
@@ -5118,7 +5256,7 @@ export class Database {
     return { snapshotId: "", recovered: false, unavailable: Boolean(activeId || hasFinal) };
   }
 
-  async saveFinal({ id = crypto.randomUUID(), name, snapshotType, sourceKey = "", createdAt = new Date().toISOString(), processingTimeMs = 0, devices, stagedDeviceQueryId = "", stagedDeviceCount = null, diagnostics = {}, comparison = null, comparisonEvents = null, comparisonStream = null, historyPlanId = "", historyPlanEventCount = null, historyPlanBaselineId = "", historyPlanBaselineSignature = "", sourceFiles = [], originalFiles = [], activate = true, updateInventory = true, consumeDevices = false, onProgress = null, signal = null }) {
+  async saveFinal({ id = crypto.randomUUID(), name, snapshotType, sourceKey = "", createdAt = new Date().toISOString(), processingTimeMs = 0, devices, stagedDeviceQueryId = "", stagedDeviceCount = null, diagnostics = {}, smartroomMacEvidence, comparison = null, comparisonEvents = null, comparisonStream = null, historyPlanId = "", historyPlanEventCount = null, historyPlanBaselineId = "", historyPlanBaselineSignature = "", sourceFiles = [], originalFiles = [], activate = true, updateInventory = true, consumeDevices = false, onProgress = null, signal = null }) {
     if (comparison && (comparisonEvents || comparisonStream) || comparisonEvents && comparisonStream) throw new Error("Передайте только один вариант сравнения History");
     if (historyPlanId && (comparison || comparisonEvents || comparisonStream)) throw new Error("План History нельзя совмещать с другим вариантом сравнения");
     if (historyPlanId && (!String(historyPlanId).startsWith("history-plan:") || !Number.isSafeInteger(historyPlanEventCount) || historyPlanEventCount < 0)) {
@@ -5178,6 +5316,7 @@ export class Database {
       deviceCount: finalDeviceCount,
       ...(Number.isSafeInteger(diagnostics?.counts?.mainUniqueMacs) && diagnostics.counts.mainUniqueMacs >= 0
         ? { mainUniqueMacs: diagnostics.counts.mainUniqueMacs } : {}),
+      ...(typeof smartroomMacEvidence === "string" ? { smartroomMacEvidence } : {}),
       chunkCount: Math.ceil(finalDeviceCount / CHUNK_SIZE),
       dataRevision: 0,
       diagnostics: serializable(diagnostics),
@@ -5362,7 +5501,7 @@ export class Database {
         const switchIp = String(device.switchIp || "").trim();
         const address = text(device.address) || text(device.physicalAddress);
         const addressSource = text(device.fieldSources?.address || device.fieldSources?.physicalAddress);
-        if (isFinalSnapshot(metadata) && switchIp && address && !isFloorOnlyAddress(address) && !["Historical switch IP mapping", "Previous Final"].includes(addressSource) && !addressSource.includes("/24")) {
+        if (isFinalSnapshot(metadata) && !device.switchAddressEvidenceConflict && switchIp && address && !isFloorOnlyAddress(address) && !["Historical switch IP mapping", "Previous Final", CURRENT_SWITCH_ADDRESS_SOURCE].includes(addressSource) && !addressSource.includes("/24")) {
           const key = `${switchIp}\u0000${address}`;
           if (!addressEvidence.has(key)) addressEvidence.set(key, { switchIp, address, deviceCount: 0, sampleMacs: [] });
           const evidence = addressEvidence.get(key);
@@ -5455,6 +5594,11 @@ export class Database {
           snapshotId: id,
           observationCount: Math.max(0, Number(previous?.observationCount) || 0) + 1,
         };
+        if (smartroomMacEvidence !== undefined && diagnostics.counts?.smartroomRaw > 0) {
+          for (const field of ["room", "address", "physicalAddress"]) {
+            if (!text(device[field])) inventoryRecord[field] = "";
+          }
+        }
         inventoryRecord.deviceIdKey = keyText(inventoryRecord.deviceId);
         inventoryRecord.serialKey = keyText(inventoryRecord.serial);
         for (const field of INVENTORY_SORT_FIELDS) if (inventoryRecord[field] === null || inventoryRecord[field] === undefined) inventoryRecord[field] = "";
@@ -5499,6 +5643,14 @@ export class Database {
     if (mainMacBuckets.size || metadata.mainUniqueMacs != null) {
       await mergeMainMacBuckets(settings, mainMacBuckets);
       settings.put({ key: mainMacLedgerMarker(metadata), value: [...mainMacBuckets.values()].reduce((total, bucket) => total + bucket.size, 0) });
+    }
+    if (smartroomMacEvidence) {
+      const buckets = new Map();
+      for (let index = 0; index < smartroomMacEvidence.length; index += 12) {
+        const mac = normalizeMac(smartroomMacEvidence.slice(index, index + 12));
+        if (mac) collectMainMacBucket(buckets, mac, SMARTROOM_MAC_BUCKET_PREFIX);
+      }
+      await mergeMainMacBuckets(settings, buckets, "");
     }
     if (activate) settings.put({ key: "activeSnapshotId", value: id });
     tx.objectStore("settings").put({ key: "analyticsRevision", value: Date.now() });
@@ -7775,6 +7927,15 @@ export class Database {
     await transactionDone(tx);
   }
 
+  async disconnectDataDirectory() {
+    const db = await this.open();
+    const tx = db.transaction(["fileHandles", "settings"], "readwrite");
+    const done = transactionDone(tx);
+    tx.objectStore("fileHandles").delete("data-directory");
+    tx.objectStore("settings").delete("dataDirectoryArchiveStamp");
+    await done;
+  }
+
   async workspaceSourceFileHandles() {
     const db = await this.open();
     const tx = db.transaction("fileHandles", "readonly");
@@ -9044,11 +9205,15 @@ export class Database {
           }));
         } else {
           const ipMappingMerges = [];
-          if (collection === "settings") await mergeMainMacBuckets(store, archivedMainMacBuckets(page.map(({ value }) => value)));
+          if (collection === "settings") {
+            const records = page.map(({ value }) => value);
+            await mergeMainMacBuckets(store, archivedMainMacBuckets(records));
+            await mergeMainMacBuckets(store, archivedMainMacBuckets(records, SMARTROOM_MAC_BUCKET_PREFIX), "");
+          }
           for (const { value: item } of page) {
             const key = keyFor(item);
             if (key === null || key === undefined || key === false) continue;
-            if (collection === "settings" && (key === MAIN_MAC_TOTAL_KEY || key.startsWith(MAIN_MAC_BUCKET_PREFIX))) continue;
+            if (collection === "settings" && (key === MAIN_MAC_TOTAL_KEY || key.startsWith(MAIN_MAC_BUCKET_PREFIX) || key.startsWith(SMARTROOM_MAC_BUCKET_PREFIX))) continue;
             if (collection === "settings" && key === "ipAddressMappings") {
               ipMappingMerges.push((async () => {
                 const existing = await requestResult(store.get(key));
@@ -9902,8 +10067,9 @@ export class Database {
     }
     const settingsStore = tx.objectStore("settings");
     await mergeMainMacBuckets(settingsStore, archivedMainMacBuckets(archive.settings || []));
+    await mergeMainMacBuckets(settingsStore, archivedMainMacBuckets(archive.settings || [], SMARTROOM_MAC_BUCKET_PREFIX), "");
     for (const item of archive.settings || []) {
-      if (item?.key === MAIN_MAC_TOTAL_KEY || item?.key?.startsWith(MAIN_MAC_BUCKET_PREFIX)) continue;
+      if (item?.key === MAIN_MAC_TOTAL_KEY || item?.key?.startsWith(MAIN_MAC_BUCKET_PREFIX) || item?.key?.startsWith(SMARTROOM_MAC_BUCKET_PREFIX)) continue;
       if (item?.key && !(await requestResult(settingsStore.get(item.key)))) settingsStore.put(item);
     }
     const modelStore = tx.objectStore("knownModels");

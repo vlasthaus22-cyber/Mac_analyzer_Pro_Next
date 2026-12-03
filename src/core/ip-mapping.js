@@ -1,5 +1,33 @@
 import { csvQuote } from "./csv-cell.js";
-import { canCompletePhysicalAddress, isFloorOnlyAddress, normalizeIp, text } from "./normalize.js";
+import { addressLocationParts, canCompletePhysicalAddress, isFloorOnlyAddress, keyText, normalizeIp, text } from "./normalize.js";
+
+export const CURRENT_SWITCH_ADDRESS_SOURCE = "SmartRoom · точный IP коммутатора";
+
+export function observeCurrentSwitchAddress(index, rawIp, rawAddress) {
+  const ip = normalizeIp(rawIp);
+  const address = text(rawAddress);
+  if (!ip || !address || isFloorOnlyAddress(address)) return;
+  if (!index.has(ip)) index.set(ip, address);
+  else if (keyText(index.get(ip)) !== keyText(address)) index.set(ip, "");
+}
+
+export function applyCurrentSwitchAddress(device, index) {
+  const address = index.get(normalizeIp(device.switchIp));
+  if (!canApplySwitchAddress(device, address)) return false;
+  device.address = address;
+  device.fieldSources ||= {};
+  device.fieldSources.address = CURRENT_SWITCH_ADDRESS_SOURCE;
+  return true;
+}
+
+export function canApplySwitchAddress(device, address) {
+  if (!address || device.switchAddressEvidenceConflict || device.switchAddressInferenceBlocked
+    || !canCompletePhysicalAddress(device.address, address)
+    || (text(device.physicalAddress) && !canCompletePhysicalAddress(device.physicalAddress, address))) return false;
+  const location = addressLocationParts(address);
+  return !["city", "site", "floor"].some((field) => keyText(device[field]) && keyText(location[field])
+    && keyText(device[field]) !== keyText(location[field]));
+}
 
 export const DEFAULT_IP_ENRICHMENT_SETTINGS = Object.freeze({
   enabled: true,

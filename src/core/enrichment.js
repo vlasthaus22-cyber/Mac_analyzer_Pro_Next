@@ -24,7 +24,7 @@ import { DEFAULT_COMPARISON_SETTINGS, normalizeComparisonSettings, resolveConfig
 import { DEFAULT_HISTORY_ENRICHMENT_SETTINGS, normalizeHistoryEnrichmentSettings } from "./history-enrichment-settings.js";
 import { trimComparisonDeviceInPlace } from "./compact-final-analytics.js";
 import { assertBrowserHeapReserve } from "./import-limits.js";
-import { applyIpMapping, createIpMappingIndex, DEFAULT_IP_ENRICHMENT_SETTINGS, normalizeIpEnrichmentSettings } from "./ip-mapping.js";
+import { applyCurrentSwitchAddress, applyIpMapping, createIpMappingIndex, DEFAULT_IP_ENRICHMENT_SETTINGS, normalizeIpEnrichmentSettings, observeCurrentSwitchAddress } from "./ip-mapping.js";
 
 export { applyDdIoIp, buildDdIoIndex, buildDdIoIndexFromRows };
 
@@ -234,6 +234,7 @@ const ENRICHMENT_FIELD_BY_DEVICE_FIELD = Object.freeze({
   switchPort: "switch_port",
 });
 const LOCATION_MERGE_FIELDS = new Set(["businessUnit", "city", "site", "floor", "room", "address", "physicalAddress", "locationPath", "smartroomId"]);
+const CURRENT_LOCATION_FIELDS = new Set([...LOCATION_MERGE_FIELDS, "switchIp", "switchPort"]);
 
 function setKnown(target, field, value, source, { overwrite = false } = {}) {
   const next = text(value);
@@ -646,7 +647,7 @@ async function createMainDevicesInStage(rows, mapping, diagnostics, enrichmentFi
   return { devices: deviceStore, rowCount: rowIndex, identityIndex: { tokens: new Map() } };
 }
 
-function applyPreviousFinal(device, previousIndex, diagnostics, enrichmentFieldSettings, previousUseCounts = null) {
+function applyPreviousFinal(device, previousIndex, diagnostics, enrichmentFieldSettings, previousUseCounts = null, currentSmartroomOnly = false) {
   const result = findIdentityMatch(device, previousIndex);
   if (result.status !== "matched") return false;
   recordIdentityConflicts(diagnostics, "Previous Final", "", result);
@@ -657,7 +658,10 @@ function applyPreviousFinal(device, previousIndex, diagnostics, enrichmentFieldS
     const after = keyText(device[field]);
     return before && after && before !== after && !(field === "address" && (isFloorOnlyAddress(before) || isFloorOnlyAddress(after)));
   }) || (normalizeIp(previous.switchIp) && normalizeIp(device.switchIp) && normalizeIp(previous.switchIp) !== normalizeIp(device.switchIp));
-  mergeDevice(device, previous, "Previous Final", { enrichmentFieldSettings, ...(differentLocation ? { skipFields: LOCATION_MERGE_FIELDS } : {}) });
+  mergeDevice(device, previous, "Previous Final", {
+    enrichmentFieldSettings,
+    skipFields: currentSmartroomOnly ? CURRENT_LOCATION_FIELDS : differentLocation ? LOCATION_MERGE_FIELDS : undefined,
+  });
   if (previousUseCounts) {
     previousUseCounts[result.position] -= 1;
     if (previousUseCounts[result.position] === 0) trimComparisonDeviceInPlace(result.match);
@@ -732,6 +736,23 @@ function mergeExactSmartroomDevice(target, candidate, diagnostics, row, enrichme
   target.fieldSources ||= {};
   const observed = target.smartroomMergeLocation ||= {};
   const skipFields = new Set();
+  const smartroomIp = normalizeIp(candidate.ip);
+  if (smartroomIp && enrichmentFieldSettings.ip) {
+    skipFields.add("ip");
+    if (!observed.endpointIp) {
+      observed.endpointIp = smartroomIp;
+      observed.originalEndpointIp = { value: target.ip, source: target.fieldSources.ip };
+      setKnown(target, "ip", smartroomIp, "SmartRoom", { overwrite: true });
+    } else if (observed.endpointIp !== smartroomIp && !observed.endpointIpConflict) {
+      observed.endpointIpConflict = true;
+      target.ip = observed.originalEndpointIp.value;
+      if (observed.originalEndpointIp.source) target.fieldSources.ip = observed.originalEndpointIp.source;
+      else delete target.fieldSources.ip;
+      addDiagnosticConflict(diagnostics, { source: "SmartRoom", row, field: "ip", reason: "Разные IP устройства в SmartRoom для одного MAC" });
+    }
+  }
+  const smartroomSwitch = normalizeIp(candidate.switchIp);
+  if (smartroomSwitch && normalizeIp(target.switchIp) && smartroomSwitch !== normalizeIp(target.switchIp)) observed.switchConflict = true;
   for (const field of ["deviceId", "serial"]) {
     if (text(target[field]) && text(candidate[field]) && keyText(target[field]) !== keyText(candidate[field])) {
       skipFields.add(field);
@@ -782,7 +803,7 @@ function mergeExactSmartroomDevice(target, candidate, diagnostics, row, enrichme
   mergeDevice(target, { ...candidate, mac: matchedAlternateMac ? candidate.mac : target.mac, alternateMacs: [] }, "SmartRoom", { enrichmentFieldSettings, skipFields });
 }
 
-async function enrichSmartroom(devices, rows, mapping, strategy, diagnostics, enrichmentFieldSettings, comparisonSettings, identityIndex = null, signal, exactMac = false) {
+async function enrichSmartroom(devices, rows, mapping, strategy, diagnostics, enrichmentFieldSettings, comparisonSettings, identityIndex = null, signal, exactMac = false, switchAddresses = null, smartroomMacs = null) {
   if (Array.isArray(rows) && rows.length === 0) {
     await devices.finalize?.(devices.count);
     return 0;
@@ -819,6 +840,11 @@ async function enrichSmartroom(devices, rows, mapping, strategy, diagnostics, en
       if (!hasStrongIdentity(candidate)) {
         retainDiagnosticSample(diagnostics, "invalid", { source: "SmartRoom", row: rowNumber, reason: "Нет сильного идентификатора" });
         continue;
+      }
+      if (switchAddresses && candidate.mac) observeCurrentSwitchAddress(switchAddresses, candidate.switchIp, candidate.address || candidate.physicalAddress);
+      if (smartroomMacs) {
+        if (candidate.mac) smartroomMacs.add(candidate.mac.replaceAll(":", ""));
+        visitDeviceAlternateMacs(candidate, (mac) => { smartroomMacs.add(mac.replaceAll(":", "")); });
       }
       prepared.push({ candidate, rowNumber });
     }
@@ -916,10 +942,19 @@ async function enrichSmartroom(devices, rows, mapping, strategy, diagnostics, en
   await devices.finalize?.(devices.count);
   if (exactMac) {
     await applyDeviceBatches(devices, (device) => {
-      if (!device.smartroomMergeLocation) return false;
+      const observed = device.smartroomMergeLocation;
       delete device.smartroomMergeLocation;
+      if (observed?.switchConflict || observed?.conflict) device.switchAddressEvidenceConflict = true;
       if (device.fieldSources?.room === "SmartRoom" && text(device.room)) diagnostics.counts.smartroomMatchedWithRoom++;
-      return true;
+      const clearRoom = rowIndex > 0 && device.fieldSources?.room !== "SmartRoom" && text(device.room);
+      if (clearRoom) {
+        device.room = "";
+        delete device.fieldSources.room;
+      }
+      if (switchAddresses && observed && !observed.conflict && !observed.switchConflict) {
+        observeCurrentSwitchAddress(switchAddresses, device.switchIp, observed.address || observed.physicalAddress);
+      }
+      return Boolean(observed || clearRoom);
     }, signal);
   }
   return rowIndex;
@@ -1191,7 +1226,26 @@ export async function enrich(options = {}) {
 
   await progress(40, "Сопоставление SmartRoom");
   if (smartroomExactMac) Object.assign(diagnostics.counts, { smartroomMatchedMacs: 0, smartroomMatchedWithRoom: 0, smartroomMacLocationConflicts: 0 });
-  diagnostics.counts.smartroomRaw = await enrichSmartroom(devices, smartroomRows, mappings.smartroom || {}, strategy, diagnostics, fieldSettings, configuredComparisonSettings, main.identityIndex, signal, smartroomExactMac);
+  const switchAddresses = new Map();
+  const smartroomMacs = smartroomExactMac ? new Set() : null;
+  diagnostics.counts.smartroomRaw = await enrichSmartroom(devices, smartroomRows, mappings.smartroom || {}, strategy, diagnostics, fieldSettings, configuredComparisonSettings, main.identityIndex, signal, smartroomExactMac,
+    smartroomExactMac && ipSettings.enabled && fieldSettings.address ? switchAddresses : null, smartroomMacs);
+  const smartroomMacEvidence = smartroomMacs ? [...smartroomMacs].join("") : undefined;
+  smartroomMacs?.clear();
+  const currentSmartroomOnly = smartroomExactMac && diagnostics.counts.smartroomRaw > 0;
+  let currentSwitchAddressFilled = 0;
+  if (switchAddresses.size) {
+    await applyDeviceBatches(devices, (device) => {
+      if (switchAddresses.get(normalizeIp(device.switchIp)) === "") {
+        device.switchAddressInferenceBlocked = true;
+        return true;
+      }
+      const changed = applyCurrentSwitchAddress(device, switchAddresses);
+      if (changed) currentSwitchAddressFilled++;
+      return changed;
+    }, signal);
+  }
+  diagnostics.counts.currentSwitchAddressFilled = currentSwitchAddressFilled;
   diagnostics.counts.afterSmartroom = deviceCount(devices);
   if (deviceStore && devices !== deviceStore) {
     if (!Array.isArray(devices) || typeof deviceStore.appendPage !== "function"
@@ -1214,7 +1268,7 @@ export async function enrich(options = {}) {
     devices = deviceStore;
     await deviceStore.finalize?.(currentDeviceCount);
   }
-  const currentRoomTargets = await collectCurrentSmartroomRoomTargets(devices, { signal, maxTargets: maxCurrentRoomTargets });
+  const currentRoomTargets = currentSmartroomOnly ? new Set() : await collectCurrentSmartroomRoomTargets(devices, { signal, maxTargets: maxCurrentRoomTargets });
   let currentRoomFilled = 0;
   const canOffloadCurrentRoomIndex = currentRoomTargets === null
     && isPagedDeviceStore(devices)
@@ -1268,7 +1322,7 @@ export async function enrich(options = {}) {
       if (!previousIndex?.tokens || !previousIndex.devices) throw new Error("Не удалось построить пакетный индекс предыдущего Final");
       let changed = false;
       for (let index = 0; index < rows.length; index += 1) {
-        if (applyPreviousFinal(rows[index], previousIndex, diagnostics, fieldSettings)) changed = true;
+        if (applyPreviousFinal(rows[index], previousIndex, diagnostics, fieldSettings, null, currentSmartroomOnly)) changed = true;
       }
       previousIndex.tokens.clear();
       assertBrowserHeapReserve();
@@ -1289,7 +1343,7 @@ export async function enrich(options = {}) {
     await forEachDevicePage(devices, (rows) => {
       let changed = false;
       for (const device of rows) {
-        if (applyPreviousFinal(device, previousIndex, diagnostics, fieldSettings, previousUseCounts)) changed = true;
+        if (applyPreviousFinal(device, previousIndex, diagnostics, fieldSettings, previousUseCounts, currentSmartroomOnly)) changed = true;
       }
       return { changed };
     }, { signal, writeBack: (_rows, result) => result?.changed === true });
@@ -1306,7 +1360,7 @@ export async function enrich(options = {}) {
   let ipMappingFilled = 0;
   if (ipMappingIndex.exact.size || ipMappingIndex.partial.size) {
     await applyDeviceBatches(devices, (device) => {
-      const changed = applyIpMapping(device, ipMappingIndex, ipSettings);
+      const changed = !device.switchAddressEvidenceConflict && !switchAddresses.has(normalizeIp(device.switchIp)) && applyIpMapping(device, ipMappingIndex, ipSettings);
       if (changed) ipMappingFilled += 1;
       return changed;
     }, signal);
@@ -1316,11 +1370,14 @@ export async function enrich(options = {}) {
   diagnostics.counts.ipMappingFilled = ipMappingFilled;
   let historicalAddressFilled = 0;
   let effectiveHistoricalAddressIndex = new Map();
-  if (ipSettings.historicalAddress) {
+  const historicalAddressAllowed = (device) => !device.switchAddressEvidenceConflict && !switchAddresses.has(normalizeIp(device.switchIp));
+  const applyAllowedHistoricalAddress = (device, index) => historicalAddressAllowed(device)
+    && Boolean(applyHistoricalAddress(device, index, { rejectConflicts: smartroomExactMac }));
+  if (ipSettings.historicalAddress && (!smartroomExactMac || fieldSettings.address)) {
     effectiveHistoricalAddressIndex = typeof loadHistoricalAddressIndex === "function"
       ? await loadDeviceIndexInBatches(
         devices,
-        (device) => (!text(device.address) || isFloorOnlyAddress(device.address)) && text(device.switchIp),
+        (device) => historicalAddressAllowed(device) && (!text(device.address) || isFloorOnlyAddress(device.address)) && text(device.switchIp),
         (device) => text(device.switchIp),
         loadHistoricalAddressIndex,
         {
@@ -1328,7 +1385,7 @@ export async function enrich(options = {}) {
           signal,
           apply: retainHistoricalAddressIndex ? null : (device, evidence) => {
             const switchIp = text(device.switchIp);
-            const changed = Boolean(applyHistoricalAddress(device, { get: (key) => key === switchIp ? evidence : null }));
+            const changed = applyAllowedHistoricalAddress(device, { get: (key) => key === switchIp ? evidence : null });
             if (changed) historicalAddressFilled += 1;
             return changed;
           },
@@ -1337,16 +1394,17 @@ export async function enrich(options = {}) {
       : historicalAddressIndex;
     if ((retainHistoricalAddressIndex || typeof loadHistoricalAddressIndex !== "function") && effectiveHistoricalAddressIndex.size) {
       await applyDeviceBatches(devices, (device) => {
-        const changed = Boolean(applyHistoricalAddress(device, effectiveHistoricalAddressIndex));
+        const changed = applyAllowedHistoricalAddress(device, effectiveHistoricalAddressIndex);
         if (changed) historicalAddressFilled += 1;
         return changed;
       }, signal);
     }
   }
+  switchAddresses.clear();
   diagnostics.counts.historicalAddressFilled = historicalAddressFilled;
   let historicalRoomFilled = 0;
   const retainRoomEvidence = Boolean(retainSmartroomRoomEvidence);
-  const effectiveHistoricalRoomIndex = typeof loadHistoricalRoomIndex === "function"
+  const effectiveHistoricalRoomIndex = currentSmartroomOnly ? new Map() : typeof loadHistoricalRoomIndex === "function"
     ? await loadDeviceIndexInBatches(
       devices,
       (device) => !text(device.room) && text(device.smartroomId),
@@ -1374,7 +1432,7 @@ export async function enrich(options = {}) {
   }
   diagnostics.counts.historicalSmartroomRoomFilled = historicalRoomFilled;
   let importedRoomFilled = 0;
-  const effectiveImportedRoomIndex = typeof loadImportedSmartroomRoomIndex === "function"
+  const effectiveImportedRoomIndex = !currentSmartroomOnly && typeof loadImportedSmartroomRoomIndex === "function"
     ? await loadDeviceIndexInBatches(
       devices,
       (device) => !text(device.room) && text(device.smartroomId),
@@ -1559,6 +1617,7 @@ export async function enrich(options = {}) {
     deviceCount: finalCount,
     deviceStore: isPagedDeviceStore(final) ? final : null,
     diagnostics,
+    smartroomMacEvidence,
     historicalAddressIndex: effectiveHistoricalAddressIndex,
     historicalRoomIndex: retainSmartroomRoomEvidence ? effectiveHistoricalRoomIndex : null,
     importedSmartroomRoomIndex: retainSmartroomRoomEvidence ? effectiveImportedRoomIndex : null,

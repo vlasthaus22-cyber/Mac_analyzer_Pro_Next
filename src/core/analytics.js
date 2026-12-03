@@ -776,12 +776,20 @@ async function buildAnalyticsPairFromChunksInternal(previous = { devices: [] }, 
     }
     const locationToIds = await roomLocationEvidenceForDevices("room-location-comparison", devices);
     const detailRows = [];
+    const rosterRows = [];
     const record = (key, event) => {
       if (!key || !roomChangeAccumulator.writeRoomChangeDetails) return;
       const value = JSON.stringify(key) + ":" + String(roomEventSequence++).padStart(12, "0");
       detailRows.push({ value, data: event });
     };
     for (const event of events) {
+      if (event.type !== "absent" && roomChangeAccumulator.writeRoomRosterPositions) {
+        const key = reconciledRoomDescriptor(event.row?.after || event.device, locationToIds).key;
+        if (key) rosterRows.push({
+          value: JSON.stringify(key) + ":" + String(event.position).padStart(12, "0"),
+          data: event.position,
+        });
+      }
       if (event.type === "added") {
         addChangeMember(event.device, stableIdentity(event.device), true, true, locationToIds);
         record(reconciledRoomDescriptor(event.device, locationToIds).key, event);
@@ -806,18 +814,19 @@ async function buildAnalyticsPairFromChunksInternal(previous = { devices: [] }, 
       }
     }
     if (detailRows.length) await roomChangeAccumulator.writeRoomChangeDetails(detailRows);
+    if (rosterRows.length) await roomChangeAccumulator.writeRoomRosterPositions(rosterRows);
   };
   const statusVendors = new Map();
   const countStatusVendor = (device) => addCount(statusVendors, deviceManufacturer(device) || "Unknown");
   const analyticsPass = createSummary({
-    onAdded: (device) => {
-      if (pagedRoomChanges) pendingRoomChangeEvents.push({ type: "added", device });
+    onAdded: (device, position) => {
+      if (pagedRoomChanges) pendingRoomChangeEvents.push({ type: "added", device, position });
       else addChangeMember(device, stableIdentity(device), true, true);
     },
-    onModified: (row) => {
+    onModified: (row, position) => {
       if (dashboardStatus === "changed") countStatusVendor(row.after);
       if (pagedRoomChanges) {
-        pendingRoomChangeEvents.push({ type: "modified", row });
+        pendingRoomChangeEvents.push({ type: "modified", row, position });
         return;
       }
       const beforeRoom = reconciledRoomDescriptor(row.before, comparisonRoomLocations);
@@ -828,9 +837,9 @@ async function buildAnalyticsPairFromChunksInternal(previous = { devices: [] }, 
         addChangeMember(row.after, identity, true, true);
       } else addChangeMember(row.after, identity, true, true);
     },
-    onUnchanged: (row) => {
+    onUnchanged: (row, position) => {
       if (dashboardStatus === "unchanged") countStatusVendor(row.after);
-      if (pagedRoomChanges) pendingRoomChangeEvents.push({ type: "unchanged", row });
+      if (pagedRoomChanges) pendingRoomChangeEvents.push({ type: "unchanged", row, position });
       else addChangeMember(row.after, row.identity || stableIdentity(row.after) || stableIdentity(row.before), false, true);
     },
     onAbsent: (device) => {

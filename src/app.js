@@ -96,14 +96,14 @@ import { inventorySearchCsvChunks, inventorySearchTsvChunks, tableRowsTsv, table
 import { createSnapshotXlsxSheets, writeSnapshotCsv, writeSnapshotHtml, writeSnapshotJson, writeSnapshotText, writeSnapshotYaml } from "./core/snapshot-export.js";
 import { createSnapshotPdfBlob } from "./core/pdf-export.js";
 import { createInventorySearchXlsxSheets, createInventoryXlsxSheets } from "./core/inventory-export.js";
-import { createXlsxWorkbookStream } from "./core/xlsx-export.js";
+import { createXlsxWorkbookStream, MAX_SHEET_DATA_ROWS } from "./core/xlsx-export.js";
 import { historyExportSheets } from "./core/history-export.js";
 import { buildDeviceAnalytics, collectDeviceAppearances, deviceAnalyticsContent, deviceAnalyticsHtmlChunks, deviceAnalyticsHtmlHistoryRows, deviceAnalyticsTxt, deviceAnalyticsXlsxSheets } from "./core/device-analytics.js";
 import { activateLazyTab, initializeLazyTabs, queryAllLazyTabs, queryLazyTab } from "./ui/lazy-tabs.js";
 import { initializeVirtualTables, refreshVirtualTable } from "./ui/virtual-table.js";
 import { installTableSorter } from "./ui/table-sorter.js";
 import { selectContextTableRow } from "./ui/table-context-selection.js";
-import { Database, database } from "./data/database.js";
+import { Database, database, databaseNameFromSearch } from "./data/database.js";
 import { getDirectoryArchiveFile, MAX_PORTABLE_ARCHIVE_BYTES, pickDataDirectory, queryDirectoryPermission, reauthorizeDirectoryHandle, requestDirectoryPermission, writeDirectoryArchive, writeDirectoryFile } from "./data/data-directory.js";
 import { consumeStoredTableRows, assignSourceMapping, effectiveMergeMapping, detectMappingReport, FIELD_LABELS, SMARTROOM_DEFAULT_FIELDS, fileObservationDate, inspectPortableArchiveHeader, listXlsxSheets, mappingRecommendationsWithoutReservedColumns, readPortableArchiveEvents, readTable, readTablePreview, readTableRowBatches, setFileObservationDateOverride, smartroomLocationIdColumn, supportsBoundedTableRows } from "./data/importer.js";
 import {
@@ -330,6 +330,7 @@ const state = {
   analyticsRoomCoverageListRequest: 0,
   analyticsRequests: createRequestGate(),
   dataDirectoryHandle: null,
+  dataDirectoryController: null,
   dataDirectoryPermission: "unavailable",
   dataDirectoryArchiveWritable: false,
   dataDirectoryWriteFailed: false,
@@ -1418,45 +1419,59 @@ async function refreshDataDirectoryControls() {
   pickerButton.hidden = controls.picker.hidden;
   pickerButton.disabled = controls.picker.disabled;
   pickerButton.textContent = controls.picker.text;
+  $("#disconnectDataDirectoryButton").hidden = !state.dataDirectoryHandle;
   permissionButton.hidden = controls.reauthorize.hidden;
   permissionButton.textContent = controls.reauthorize.text;
   status.textContent = controls.status;
 }
 
 async function restoreDataDirectoryArchive({ skipUnchanged = false } = {}) {
+  state.dataDirectoryController?.abort();
+  const controller = new AbortController();
+  const { signal } = controller;
+  state.dataDirectoryController = controller;
   state.dataDirectoryArchiveWritable = false;
   state.dataDirectoryWriteFailed = false;
-  state.dataDirectoryHandle = await database.dataDirectoryHandle();
+  const handle = await database.dataDirectoryHandle();
+  if (signal.aborted) return false;
+  state.dataDirectoryHandle = handle;
   if (!state.dataDirectoryHandle) {
     state.dataDirectoryPermission = "unavailable";
     await refreshDataDirectoryControls();
     return false;
   }
-  state.dataDirectoryPermission = await queryDirectoryPermission(state.dataDirectoryHandle);
+  const permission = await queryDirectoryPermission(handle);
+  if (signal.aborted) return false;
+  state.dataDirectoryPermission = permission;
   await refreshDataDirectoryControls();
   if (state.dataDirectoryPermission !== "granted") return false;
   try {
-    const file = await getDirectoryArchiveFile(state.dataDirectoryHandle);
+    const file = await getDirectoryArchiveFile(handle);
+    signal.throwIfAborted();
     if (!file) {
       state.dataDirectoryArchiveWritable = true;
       state.dataDirectoryIssue = "Архив в выбранной папке отсутствует; будет создан после сверки с IndexedDB.";
       return false;
     }
-    const stamp = JSON.stringify([state.dataDirectoryHandle.name, file.name, file.size, file.lastModified]);
+    const stamp = JSON.stringify([handle.name, file.name, file.size, file.lastModified]);
     const previousStamp = await database.getSetting("dataDirectoryArchiveStamp", "");
+    signal.throwIfAborted();
     if (skipUnchanged && previousStamp === stamp) {
       state.dataDirectoryArchiveWritable = true;
       state.dataDirectoryIssue = "";
       return false;
     }
-    await importPortableArchiveFile(file, { preserveActiveSnapshot: true, reportProgress: !skipUnchanged });
+    await importPortableArchiveFile(file, { preserveActiveSnapshot: true, reportProgress: !skipUnchanged, signal });
+    signal.throwIfAborted();
     await database.setSetting("dataDirectoryArchiveStamp", stamp);
+    signal.throwIfAborted();
     state.dataDirectoryArchiveWritable = true;
     state.dataDirectoryIssue = "";
     state.analytics = null;
-    $("#dataDirectoryStatus").textContent = `Архив из «${state.dataDirectoryHandle.name || "папки данных"}» объединён с IndexedDB.`;
+    $("#dataDirectoryStatus").textContent = `Архив из «${handle.name || "папки данных"}» объединён с IndexedDB.`;
     return true;
   } catch (error) {
+    if (signal.aborted) return false;
     state.dataDirectoryIssue = `Автовосстановление не выполнено; файл не перезаписан: ${error.message}`;
     $("#dataDirectoryStatus").textContent = state.dataDirectoryIssue;
     return false;
@@ -1493,24 +1508,29 @@ function portableDatabaseArchiveOptions() {
 
 async function synchronizeDataDirectoryArchiveOnce() {
   const handle = state.dataDirectoryHandle;
+  const signal = state.dataDirectoryController?.signal;
   if (!handle || !state.dataDirectoryArchiveWritable) return;
   try {
-    state.dataDirectoryPermission = await queryDirectoryPermission(handle);
+    const permission = await queryDirectoryPermission(handle);
+    signal?.throwIfAborted();
+    state.dataDirectoryPermission = permission;
     if (state.dataDirectoryPermission !== "granted") {
       await refreshDataDirectoryControls();
       return;
     }
-    await writeDirectoryArchive(handle, portableDatabaseArchiveStream());
+    await writeDirectoryArchive(handle, portableDatabaseArchiveStream(), { signal });
     if (handle !== state.dataDirectoryHandle) {
       state.dataDirectorySyncRequested = true;
       return;
     }
     state.dataDirectoryWriteFailed = false;
     const writtenFile = await getDirectoryArchiveFile(handle);
+    signal?.throwIfAborted();
     if (writtenFile) await database.setSetting("dataDirectoryArchiveStamp", JSON.stringify([handle.name, writtenFile.name, writtenFile.size, writtenFile.lastModified]));
     state.dataDirectoryIssue = "";
     $("#dataDirectoryStatus").textContent = `Portable archive синхронизирован · ${new Date().toLocaleString("ru-RU")}.`;
   } catch (error) {
+    if (signal?.aborted) return;
     if (handle !== state.dataDirectoryHandle) {
       state.dataDirectorySyncRequested = true;
       return;
@@ -1536,6 +1556,7 @@ async function autoSaveActiveFinal() {
   if (state.autoSaveRunning) return;
   const status = $("#autoSaveStatus");
   const handle = state.dataDirectoryHandle;
+  const signal = state.dataDirectoryController?.signal;
   if (!state.activeSnapshot || !(state.activeSnapshot.deviceCount > 0)) {
     status.textContent = "Автосохранение снимок объединения ожидает успешный снимок с устройствами.";
     return;
@@ -1550,7 +1571,9 @@ async function autoSaveActiveFinal() {
   }
   state.autoSaveRunning = true;
   try {
-    state.dataDirectoryPermission = await queryDirectoryPermission(handle);
+    const permission = await queryDirectoryPermission(handle);
+    signal?.throwIfAborted();
+    state.dataDirectoryPermission = permission;
     if (state.dataDirectoryPermission !== "granted") {
       await refreshDataDirectoryControls();
       status.textContent = "Автосохранение пропущено: разрешите доступ к папке кнопкой в шапке приложения.";
@@ -1563,8 +1586,9 @@ async function autoSaveActiveFinal() {
     const sheets = createSnapshotXlsxSheets(database, state.activeSnapshot, columns);
     let result;
     try {
-      result = await writeDirectoryFile(handle, fileName, createXlsxWorkbookStream(sheets));
+      result = await writeDirectoryFile(handle, fileName, createXlsxWorkbookStream(sheets), { signal });
     } catch (error) {
+      if (signal?.aborted) return;
       state.dataDirectoryWriteFailed = true;
       state.dataDirectoryIssue = `Автосохранение не выполнено: ${error.message}. снимок объединения остаётся в IndexedDB; выберите другую папку.`;
       try { state.dataDirectoryPermission = await queryDirectoryPermission(handle); } catch { state.dataDirectoryPermission = "prompt"; }
@@ -1573,6 +1597,7 @@ async function autoSaveActiveFinal() {
     }
     status.textContent = `снимок объединения сохранён в ${result.fileName} · ${date.toLocaleString("ru-RU")}.`;
   } catch (error) {
+    if (signal?.aborted) return;
     status.textContent = `Автосохранение не выполнено: ${error.message}. снимок объединения остаётся в IndexedDB.`;
   } finally {
     state.autoSaveRunning = false;
@@ -1601,14 +1626,22 @@ async function chooseDataDirectory() {
   if (!supportsDataDirectoryAccess()) throw new Error("Выбор папки данных доступен в поддерживаемом Chrome или Edge в защищённом контексте");
   const handle = await pickDataDirectory((options) => globalThis.showDirectoryPicker(options));
   if (!handle) return;
+  state.dataDirectoryController?.abort();
+  const controller = new AbortController();
+  state.dataDirectoryController = controller;
   state.dataDirectoryWriteFailed = false;
   state.dataDirectoryIssue = "";
   await database.setDataDirectoryHandle(handle);
+  if (controller.signal.aborted) return;
   state.dataDirectoryHandle = handle;
-  state.dataDirectoryPermission = await queryDirectoryPermission(handle);
+  const permission = await queryDirectoryPermission(handle);
+  if (controller.signal.aborted) return;
+  state.dataDirectoryPermission = permission;
   await refreshDataDirectoryControls();
   if (state.dataDirectoryPermission !== "granted") {
-    state.dataDirectoryPermission = await requestDirectoryPermission(handle);
+    const requested = await requestDirectoryPermission(handle);
+    if (controller.signal.aborted) return;
+    state.dataDirectoryPermission = requested;
   }
   if (state.dataDirectoryPermission === "granted") {
     await restoreDataDirectoryArchive();
@@ -1618,13 +1651,27 @@ async function chooseDataDirectory() {
   }
 }
 
+async function disconnectDataDirectory() {
+  state.dataDirectoryController?.abort();
+  state.dataDirectoryHandle = null;
+  state.dataDirectoryPermission = "unavailable";
+  state.dataDirectoryArchiveWritable = false;
+  state.dataDirectoryWriteFailed = false;
+  state.dataDirectorySyncRequested = false;
+  await database.disconnectDataDirectory();
+  await refreshDataDirectoryControls();
+  $("#autoSaveStatus").textContent = "Папка отключена. Автосохранение в папку остановлено.";
+}
+
 async function reauthorizeDataDirectory() {
   if (state.dataDirectoryWriteFailed) return chooseDataDirectory();
   if (!state.dataDirectoryHandle) return chooseDataDirectory();
-  await reauthorizeDirectoryHandle(state.dataDirectoryHandle, {
-    onPermission: (permission) => { state.dataDirectoryPermission = permission; },
+  const handle = state.dataDirectoryHandle;
+  await reauthorizeDirectoryHandle(handle, {
+    onPermission: (permission) => { if (state.dataDirectoryHandle === handle) state.dataDirectoryPermission = permission; },
     onDenied: () => refreshDataDirectoryControls(),
     onGranted: async () => {
+      if (state.dataDirectoryHandle !== handle) return;
       await restoreDataDirectoryArchive();
       await refreshDatabaseState();
     },
@@ -3228,6 +3275,11 @@ async function enrichStandaloneDevices(devices, signal, { progressStart = 55, pr
 }
 
 let filePreview = null;
+const FILE_PREVIEW_COLUMNS = [
+  ["mac", "MAC"], ["deviceId", "Device ID"], ["serial", "Серийный номер"], ["hostname", "Hostname"],
+  ["manufacturer", "Производитель"], ["model", "Модель"], ["ip", "IP устройства"],
+  ["switchIp", "IP коммутатора"], ["switchPort", "Порт"], ["room", "Помещение"],
+];
 
 function resetFilePreview() {
   const old = filePreview;
@@ -3236,7 +3288,7 @@ function resetFilePreview() {
   old?.iterator?.return().catch(() => {});
   for (const id of ["filePreviewStatus", "filePreviewResults", "filePreviewMapping"]) $(`#${id}`).replaceChildren();
   for (const id of ["filePreviewSheetLabel", "filePreviewMappingDetails"]) $(`#${id}`).hidden = true;
-  for (const id of ["filePreviewRun", "filePreviewNext"]) $(`#${id}`).disabled = true;
+  for (const id of ["filePreviewRun", "filePreviewNext", "filePreviewExportXlsx"]) $(`#${id}`).disabled = true;
 }
 
 async function prepareFilePreview(file, requestedSheet = "") {
@@ -3248,6 +3300,7 @@ async function prepareFilePreview(file, requestedSheet = "") {
   const preview = await readTablePreview(file, { maxRows: 50, sheetName: requestedSheet, signal: request.controller.signal });
   if (filePreview !== request) return;
   request.sheetName = preview.sheet || requestedSheet;
+  request.headers = preview.headers;
   const sheets = preview.sheets || [];
   const mapping = detectSingleFileMapping(preview.headers, preview.rows);
   $("#filePreviewSheetLabel").hidden = sheets.length < 2;
@@ -3256,19 +3309,68 @@ async function prepareFilePreview(file, requestedSheet = "") {
   $("#filePreviewMapping").innerHTML = SINGLE_FILE_FIELDS.map((field) => `<label>${escapeHtml(FIELD_LABELS[field] || field)}<select data-preview-field="${field}"><option value="">Не использовать</option>${preview.headers.map((header, index) => `<option value="${index}" ${mapping[field] === index ? "selected" : ""}>${escapeHtml(header || `Колонка ${index + 1}`)}</option>`).join("")}</select></label>`).join("");
   $("#filePreviewMappingDetails").open = hasSingleFileMappingConflicts(detectMappingReport(preview.headers, preview.rows, "single"));
   $("#filePreviewRun").disabled = false;
+  $("#filePreviewExportXlsx").disabled = false;
   $("#filePreviewStatus").textContent = `${file.name} · проверьте сопоставление и запустите проверку.`;
+}
+
+function selectedFilePreviewMapping() {
+  const mapping = Object.fromEntries([...$("#filePreviewMapping").querySelectorAll("[data-preview-field]")]
+    .filter((select) => select.value !== "").map((select) => [select.dataset.previewField, Number(select.value)]));
+  if (!["id", "deviceId", "serial", "mac", "mac2"].some((field) => Number.isInteger(mapping[field]))) {
+    throw new Error("Выберите колонку MAC, внутреннего ID, Device ID или серийного номера.");
+  }
+  if (new Set(Object.values(mapping)).size !== Object.keys(mapping).length) throw new Error("Одна колонка не может быть назначена нескольким полям.");
+  return mapping;
+}
+
+async function enrichFilePreviewRows(rows, mapping, signal) {
+  const devices = rows.map((row) => mapRow(row, mapping, "Проверяемый файл"));
+  const lookups = devices.map(filePreviewLookupDevice);
+  const catalog = await database.inventoryCandidatesForDevices(lookups.filter(Boolean), { includeExactAliases: true });
+  const matches = devices.map((device, index) => fillFromPreviewCatalog(device, catalog.get(lookups[index]?.id)?.records));
+  const eligible = matches.filter((item, index) => lookups[index] && item.match !== "review").map((item) => item.device);
+  if (eligible.length) await enrichStandaloneDevices(eligible, signal, { readOnly: true });
+  return matches;
+}
+
+function filePreviewMatchLabel(match) {
+  return match === "found" ? "Найдено" : match === "review" ? "Неоднозначно" : "Не найдено";
+}
+
+async function exportFilePreviewXlsx() {
+  const request = filePreview;
+  if (!request) return;
+  const mapping = selectedFilePreviewMapping();
+  const button = $("#filePreviewExportXlsx");
+  button.disabled = true;
+  try {
+    const sheets = [{
+      name: "Обогащённый файл",
+      headings: [...request.headers, ...FILE_PREVIEW_COLUMNS.map(([, label]) => `Результат · ${label}`), "Результат · Полный адрес", "Совпадение в каталоге"],
+      rows: (async function* () {
+        const signal = request.controller.signal;
+        const source = readTableRowBatches(request.file, { sheetName: request.sheetName, batchSize: 100, signal });
+        for await (const rows of source) {
+          const matches = await enrichFilePreviewRows(rows, mapping, signal);
+          for (const [index, { device, match }] of matches.entries()) {
+            yield [...request.headers.map((_, column) => rows[index][column] ?? ""),
+              ...FILE_PREVIEW_COLUMNS.map(([field]) => device[field] || ""), fullRoomAddress(device), filePreviewMatchLabel(match)];
+          }
+        }
+      })(),
+    }];
+    await downloadReadableStream("enriched-file.xlsx", createXlsxWorkbookStream(sheets),
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Обогащённый файл Excel");
+  } finally {
+    if (filePreview === request) button.disabled = false;
+  }
 }
 
 async function loadFilePreviewPage(restart = false) {
   const request = filePreview;
   if (!request || request.loading) return;
   if (restart) {
-    const mapping = Object.fromEntries([...$("#filePreviewMapping").querySelectorAll("[data-preview-field]")]
-      .filter((select) => select.value !== "").map((select) => [select.dataset.previewField, Number(select.value)]));
-    if (!["id", "deviceId", "serial", "mac", "mac2"].some((field) => Number.isInteger(mapping[field]))) {
-      throw new Error("Выберите колонку MAC, внутреннего ID, Device ID или серийного номера.");
-    }
-    if (new Set(Object.values(mapping)).size !== Object.keys(mapping).length) throw new Error("Одна колонка не может быть назначена нескольким полям.");
+    const mapping = selectedFilePreviewMapping();
     await request.iterator?.return();
     if (filePreview !== request) return;
     request.iterator = readTableRowBatches(request.file, { sheetName: request.sheetName, batchSize: 100, signal: request.controller.signal });
@@ -3286,19 +3388,9 @@ async function loadFilePreviewPage(restart = false) {
       status.textContent = `Файл прочитан. Проверено строк: ${request.offset.toLocaleString("ru-RU")}.`;
       return;
     }
-    const devices = rows.map((row) => mapRow(row, request.mapping, "Проверяемый файл"));
-    const lookups = devices.map(filePreviewLookupDevice);
-    const catalog = await database.inventoryCandidatesForDevices(lookups.filter(Boolean), { includeExactAliases: true });
-    const matches = devices.map((device, index) => fillFromPreviewCatalog(device, catalog.get(lookups[index]?.id)?.records));
-    const eligible = matches.filter((item, index) => lookups[index] && item.match !== "review").map((item) => item.device);
-    if (eligible.length) await enrichStandaloneDevices(eligible, request.controller.signal, { readOnly: true });
+    const matches = await enrichFilePreviewRows(rows, request.mapping, request.controller.signal);
     if (filePreview !== request) return;
-    const columns = [
-      ["mac", "MAC"], ["deviceId", "Device ID"], ["serial", "Серийный номер"], ["hostname", "Hostname"],
-      ["manufacturer", "Производитель"], ["model", "Модель"], ["ip", "IP устройства"],
-      ["switchIp", "IP коммутатора"], ["switchPort", "Порт"], ["room", "Помещение"],
-    ];
-    $("#filePreviewResults").innerHTML = `<div class="table-scroll"><table class="data-table"><thead><tr><th>Строка</th>${columns.map(([, label]) => `<th>${label}</th>`).join("")}<th>Полный адрес</th><th>Совпадение в каталоге</th></tr></thead><tbody>${matches.map(({ device, match }, index) => `<tr><td>${request.offset + index + 2}</td>${columns.map(([field]) => `<td title="${escapeHtml(device.fieldSources?.[field] || "")}">${escapeHtml(device[field] || "—")}</td>`).join("")}<td>${escapeHtml(fullRoomAddress(device))}</td><td>${match === "found" ? "Найдено" : match === "review" ? "Неоднозначно" : "Не найдено"}</td></tr>`).join("")}</tbody></table></div>`;
+    $("#filePreviewResults").innerHTML = `<div class="table-scroll"><table class="data-table"><thead><tr><th>Строка</th>${FILE_PREVIEW_COLUMNS.map(([, label]) => `<th>${label}</th>`).join("")}<th>Полный адрес</th><th>Совпадение в каталоге</th></tr></thead><tbody>${matches.map(({ device, match }, index) => `<tr><td>${request.offset + index + 2}</td>${FILE_PREVIEW_COLUMNS.map(([field]) => `<td title="${escapeHtml(device.fieldSources?.[field] || "")}">${escapeHtml(device[field] || "—")}</td>`).join("")}<td>${escapeHtml(fullRoomAddress(device))}</td><td>${filePreviewMatchLabel(match)}</td></tr>`).join("")}</tbody></table></div>`;
     status.textContent = `Строки ${request.offset + 2}–${request.offset + rows.length + 1}. Данные в базу не записаны.`;
     request.offset += rows.length;
     $("#filePreviewNext").disabled = false;
@@ -4645,7 +4737,7 @@ async function executeEnrichment({ tables, mappings, files, name, strategy, prog
   let presentation = null;
   const historicalAddressSummary = includeSwitchIpReport ? createHistoricalAddressDeviceSummaryAccumulator() : null;
   const appliedSmartroomSummary = includeSwitchIpReport ? createAppliedSmartroomMappingSummaryAccumulator() : null;
-  const sourceKey = buildSourceKey({ strategy, files, mappings, sourceDigests, mergeVersion: 2 });
+  const sourceKey = buildSourceKey({ strategy, files, mappings, sourceDigests, mergeVersion: 3 });
   progress(start + 0.96 * (end - start), "Атомарное сохранение снимок объединения", "Обогащение");
   const finalDeviceCount = Number(result.deviceCount ?? result.devices.length);
   let historyPlan = null;
@@ -4717,6 +4809,7 @@ async function executeEnrichment({ tables, mappings, files, name, strategy, prog
       stagedDeviceQueryId,
       stagedDeviceCount: finalDeviceCount,
       diagnostics: result.diagnostics,
+      smartroomMacEvidence: result.smartroomMacEvidence,
       historyPlanId: historyPlan.queryId,
       historyPlanEventCount: historyPlan.eventCount,
       historyPlanBaselineId: activeSnapshotId,
@@ -4976,7 +5069,7 @@ async function runEnrichment() {
   let historicalAddressPage = null;
   try { historicalAddressPage = await loadHistoricalAddressDetailsPage(historicalAddressCandidates); }
   catch (error) { showError(error); }
-  $("#enrichmentSummary").innerHTML = `<h3>${result.metadata.reused ? "Этот набор файлов уже объединён" : "Снимок объединения успешно сохранён"}</h3><p>Main raw: <strong>${result.diagnostics.counts.mainRaw}</strong> · Main unique: <strong>${result.diagnostics.counts.mainUnique}</strong> · после SmartRoom: <strong>${result.diagnostics.counts.afterSmartroom}</strong> · DDIO IP: <strong>${result.diagnostics.counts.ddioMatchedIp}</strong> · адрес из истории: <strong>${result.diagnostics.counts.historicalAddressFilled}</strong> · помещение по Smartroom ID из истории: <strong>${result.diagnostics.counts.historicalSmartroomRoomFilled}</strong> · снимок объединения: <strong>${result.diagnostics.counts.finalUnique}</strong></p><p>Автоопределение: производитель заполнен у <strong>${detectedVendors}</strong> устройств (OUI, текст или похожие MAC); модель — у <strong>${detectedModels}</strong> (локальная база, MAC5 или похожие MAC). Определение модели ограничено доступными локальными правилами и данными снимок объединения.</p><p>Несопоставленных: ${result.diagnostics.counts.unmatchedTotal ?? result.diagnostics.unmatched.length} (примеры ${result.diagnostics.unmatched.length}, пропущено ${result.diagnostics.counts.unmatchedTruncated || 0}) · конфликтов: ${result.diagnostics.counts.conflictsTotal ?? result.diagnostics.conflicts.length} (примеры ${result.diagnostics.conflicts.length}, пропущено ${result.diagnostics.counts.conflictsTruncated || 0}) · некорректных: ${result.diagnostics.counts.invalidTotal ?? result.diagnostics.invalid.length} (примеры ${result.diagnostics.invalid.length}, пропущено ${result.diagnostics.counts.invalidTruncated || 0})</p>${identityConflictDetails(result.diagnostics.conflicts, result.diagnostics.counts.identityConflictsTotal)}${finalHistoryComparisonDetails(result.diagnostics.historyComparison)}<div data-switch-ip-change-container>${historicalSwitchChangeDetails(switchIpChangePage)}</div>${historicalAddressDetails(appliedHistoricalAddressIps, historicalAddressPage)}${historicalSmartroomDetails(result.historicalRoomIndex, appliedSmartroomSummary.historicalCount)}${importedSmartroomDetails(result.importedSmartroomRoomIndex, appliedSmartroomSummary.importedCount)}`;
+  $("#enrichmentSummary").innerHTML = `<h3>${result.metadata.reused ? "Этот набор файлов уже объединён" : "Снимок объединения успешно сохранён"}</h3><p>Main raw: <strong>${result.diagnostics.counts.mainRaw}</strong> · Main unique: <strong>${result.diagnostics.counts.mainUnique}</strong> · после SmartRoom: <strong>${result.diagnostics.counts.afterSmartroom}</strong> · DDIO IP: <strong>${result.diagnostics.counts.ddioMatchedIp}</strong> · адрес по IP из SmartRoom: <strong>${result.diagnostics.counts.currentSwitchAddressFilled || 0}</strong> · адрес из истории: <strong>${result.diagnostics.counts.historicalAddressFilled}</strong> · помещение по Smartroom ID из истории: <strong>${result.diagnostics.counts.historicalSmartroomRoomFilled}</strong> · снимок объединения: <strong>${result.diagnostics.counts.finalUnique}</strong></p><p>Автоопределение: производитель заполнен у <strong>${detectedVendors}</strong> устройств (OUI, текст или похожие MAC); модель — у <strong>${detectedModels}</strong> (локальная база, MAC5 или похожие MAC). Определение модели ограничено доступными локальными правилами и данными снимок объединения.</p><p>Несопоставленных: ${result.diagnostics.counts.unmatchedTotal ?? result.diagnostics.unmatched.length} (примеры ${result.diagnostics.unmatched.length}, пропущено ${result.diagnostics.counts.unmatchedTruncated || 0}) · конфликтов: ${result.diagnostics.counts.conflictsTotal ?? result.diagnostics.conflicts.length} (примеры ${result.diagnostics.conflicts.length}, пропущено ${result.diagnostics.counts.conflictsTruncated || 0}) · некорректных: ${result.diagnostics.counts.invalidTotal ?? result.diagnostics.invalid.length} (примеры ${result.diagnostics.invalid.length}, пропущено ${result.diagnostics.counts.invalidTruncated || 0})</p>${identityConflictDetails(result.diagnostics.conflicts, result.diagnostics.counts.identityConflictsTotal)}${finalHistoryComparisonDetails(result.diagnostics.historyComparison)}<div data-switch-ip-change-container>${historicalSwitchChangeDetails(switchIpChangePage)}</div>${historicalAddressDetails(appliedHistoricalAddressIps, historicalAddressPage)}${historicalSmartroomDetails(result.historicalRoomIndex, appliedSmartroomSummary.historicalCount)}${importedSmartroomDetails(result.importedSmartroomRoomIndex, appliedSmartroomSummary.importedCount)}`;
   const rekeyedIds = Number(result.diagnostics.counts.duplicateInternalIdsRekeyed) || 0;
   if (rekeyedIds) {
     const note = document.createElement("p");
@@ -5565,6 +5658,7 @@ function createDashboardRoomChangeAccumulator(database) {
       await database.mergeAnalyticsAggregateBatches(queryId, metrics);
     },
     writeRoomChangeDetails: (rows) => database.mergeAnalyticsAggregateBatches(queryId, { "room-change-details": rows }),
+    writeRoomRosterPositions: (rows) => database.mergeAnalyticsAggregateBatches(queryId, { "room-change-roster": rows }),
     writeRoomSwitchVotes: (rows) => database.mergeAnalyticsAggregateBatches(queryId, { "room-switch-votes": rows }),
     writeRoomSwitchSummaries: (rows) => database.mergeAnalyticsAggregateBatches(queryId, { "room-switch-anomaly-summary": rows }),
     writeRoomLocationEvidence: (metric, rows) => database.mergeAnalyticsRoomLocationEvidence(queryId, metric, rows),
@@ -6495,7 +6589,7 @@ async function loadRoomCoveragePage(analytics, roomKey, page) {
   $("#detailsDialog [data-dialog-content]").innerHTML = render();
   try {
     const [result, changes] = await Promise.all([
-      database.loadSnapshotRoomAnomalyPage(snapshotId, { roomKey, page, limit: 100, filters: analytics.dashboardFilters }),
+      database.loadSnapshotRoomCoveragePage(snapshotId, { queryId: analytics.roomChangeIndex.queryId, roomKey, page, limit: 100 }),
       current?.changes || database.analyticsAggregateValuePage(analytics.roomChangeIndex.queryId, "room-change-details", { prefix: JSON.stringify(roomKey) + ":", limit: 25 }),
     ]);
     if (state.analytics !== analytics || state.analyticsRoomCoverageRequests.get(roomKey) !== requestId) return;
@@ -6555,6 +6649,52 @@ async function showUnassignedAnalyticsPage(analytics, page = 1, open = false) {
     pageCount: result.pageCount,
   });
   if (open && !dialog.open) dialog.showModal();
+}
+
+function deviceXlsxSheets(name, columns, iterator, total) {
+  const sheetCount = Math.max(1, Math.ceil(total / MAX_SHEET_DATA_ROWS));
+  return Array.from({ length: sheetCount }, (_, index) => {
+    const start = index * MAX_SHEET_DATA_ROWS;
+    const count = Math.min(MAX_SHEET_DATA_ROWS, total - start);
+    return {
+      name: index ? `${name} ${index + 1}` : name,
+      headings: columns.map(({ label }) => label),
+      rows: (async function* () {
+        for (let offset = 0; offset < count; offset++) {
+          const item = await iterator.next();
+          if (item.done) throw new Error("Состав списка изменился во время выгрузки. Повторите экспорт.");
+          yield columns.map(({ key, value }) => value ? value(item.value, start + offset + 1) : item.value[key]);
+        }
+        if (index === sheetCount - 1 && !(await iterator.next()).done) throw new Error("Состав списка изменился во время выгрузки. Повторите экспорт.");
+      })(),
+    };
+  });
+}
+
+async function* projectDeviceExportPages(devices, project) {
+  let page = [];
+  for await (const device of devices) {
+    page.push(device);
+    if (page.length < 100) continue;
+    await project(page);
+    yield* page;
+    page = [];
+  }
+  if (page.length) {
+    await project(page);
+    yield* page;
+  }
+}
+
+async function exportUnassignedDevicesXlsx(analytics) {
+  const rows = projectDeviceExportPages(database.iterateSnapshotUnassignedDevices(analytics.unassignedSnapshot.id, {
+    filters: analytics.dashboardFilters,
+  }), projectConfirmedAddresses);
+  const sheets = deviceXlsxSheets("Без помещения", inventoryOutputColumns(), rows, analytics.unassignedPage.total);
+  try {
+    await downloadReadableStream("devices-without-room.xlsx", createXlsxWorkbookStream(sheets),
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Устройства без помещения");
+  } finally { await rows.return(); }
 }
 
 async function loadDashboardComparisonPage(analytics, kind, offset = 0, limit = 100, options = {}, sharedRequestId = null) {
@@ -7579,6 +7719,43 @@ async function exportSearchXlsx() {
   globalThis.setTimeout(() => { if (button.isConnected) button.textContent = "Excel / XLSX"; }, 4_000);
 }
 
+async function exportMainOnlyXlsx() {
+  const filename = "main-only-unique-macs.xlsx";
+  const mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  const description = "Уникальные MAC только в файлах от сетевиков";
+  const button = $("#exportMainOnlyXlsxButton");
+  const handleRequest = requestReadableStreamFileHandle({ suggestedName: filename, description, mimeType, extension: ".xlsx" });
+  const queryId = `main-only-export:${Date.now()}:${crypto.randomUUID()}`;
+  button.disabled = true;
+  try {
+    const { fileHandle, cancelled } = await resolveSaveHandle(handleRequest);
+    if (cancelled) return;
+    await database.clearExpiredAnalyticsAggregateQueries("main-only-export:");
+    const catalog = await database.analyticsSnapshotCatalog(state.snapshotMetadata, {
+      includeArchives: true, selectedArchiveIds: state.analyticsArchiveFileIds,
+    });
+    const available = new Map(state.snapshotMetadata.map((snapshot) => [snapshot.id, snapshot]));
+    for (const snapshot of catalog.snapshots) available.set(snapshot.id, snapshot);
+    const total = await database.buildMainOnlyExportIndex(queryId, [...available.values()], catalog.sources, (done, count) => {
+      button.textContent = `Файлы от сетевиков · ${done} / ${count}`;
+    });
+    const columns = inventoryOutputColumns();
+    if (!columns.some(({ key }) => key === "mac")) columns.unshift({ key: "mac", label: "MAC" });
+    columns.push({ key: "mainSnapshot", label: "Последний снимок с MAC" }, { key: "mainObservedAt", label: "Дата наблюдения" });
+    const rows = database.iterateMainOnlyExportDevices(queryId);
+    try {
+      const sheets = deviceXlsxSheets("MAC только в Main", columns, rows, total);
+      await downloadReadableStream(filename, createXlsxWorkbookStream(sheets), mimeType, description, fileHandle);
+    } finally { await rows.return(); }
+  } finally {
+    try { await database.clearAnalyticsAggregateQuery(queryId); }
+    finally {
+      button.textContent = "Уникальные MAC только в Main · XLSX";
+      button.disabled = false;
+    }
+  }
+}
+
 async function projectConfirmedAddresses(devices) {
   if (!state.ipEnrichmentSettings.historicalAddress) return;
   const ips = new Set(devices.filter((device) => device && (!text(device.address) || isFloorOnlyAddress(device.address)) && (!text(device.physicalAddress) || isFloorOnlyAddress(device.physicalAddress))).map((device) => normalizeIp(device.switchIp)).filter(Boolean));
@@ -7586,7 +7763,7 @@ async function projectConfirmedAddresses(devices) {
   const accumulator = createHistoricalAddressAccumulator();
   await database.forEachSwitchAddressEvidenceForIps([...ips], (record) => accumulator.add(record));
   const index = accumulator.finish();
-  for (const device of devices) if (device) applyHistoricalAddress(device, index);
+  for (const device of devices) if (device && device.switchAddressEvidenceConflict !== true) applyHistoricalAddress(device, index, { rejectConflicts: true });
 }
 
 async function projectTimelineAddresses(events) {
@@ -9507,12 +9684,12 @@ async function exportReferenceArchive() {
   }
 }
 
-async function importDatabase(file) {
+async function importDatabase(file, { separateProfile = false } = {}) {
   if (!file) return;
   if (file.size > MAX_PORTABLE_ARCHIVE_BYTES) throw new Error("Архив больше допустимого размера 4 ГиБ");
   const header = await inspectPortableArchiveHeader(file, { stopAfterHeader: true });
-  if (header.sourceFormat === "mac-analyzer-full-json") {
-    const confirmed = globalThis.confirm(
+  if (separateProfile || header.sourceFormat === "mac-analyzer-full-json") {
+    const confirmed = separateProfile || globalThis.confirm(
       "Архив MAC Analyzer Pro заменяет рабочую базу в исходной программе. Next откроет его в отдельной базе-профиле, сохранив текущую базу без изменений. Чтобы вернуться к текущим данным, используйте кнопку «Назад» или откройте исходную ссылку приложения. Продолжить?",
     );
     if (!confirmed) return false;
@@ -9525,7 +9702,9 @@ async function importDatabase(file) {
       try { await deleteIndexedDatabase(profileName); } catch { /* A failed disposable profile is never activated. */ }
       throw error;
     }
+    profileDatabase.connection?.close();
     const profileUrl = new URL(globalThis.location.href);
+    profileUrl.searchParams.set("returnDb", database.name);
     profileUrl.searchParams.set("db", profileName);
     globalThis.location.assign(profileUrl.href);
     return true;
@@ -9538,6 +9717,19 @@ async function importDatabase(file) {
   startFinalAutoSave();
   finishProgress("База импортирована");
   synchronizeDataDirectoryArchive()?.catch(showError);
+}
+
+function disconnectDatabaseProfile() {
+  const url = new URL(globalThis.location.href);
+  const returnDb = new globalThis.URLSearchParams({ db: url.searchParams.get("returnDb") || "" });
+  const previous = databaseNameFromSearch(returnDb.toString());
+  url.searchParams.delete("returnDb");
+  if (previous !== "mac-analyzer-pro-next" && previous !== database.name) url.searchParams.set("db", previous);
+  else url.searchParams.delete("db");
+  cancelActiveProcess();
+  state.dataDirectoryController?.abort();
+  database.connection?.close();
+  globalThis.location.assign(url.href);
 }
 
 async function importLegacySQLite(file, walFile = null) {
@@ -9650,9 +9842,9 @@ async function importLegacyPyQtSettings(file) {
   $("#pyqtSettingsImportStatus").textContent = `Перенесены совместимые локальные настройки (${applied}). Путь к файлу настроек не сохраняется.${mappingFileNote}${ignored}`;
 }
 
-async function importPortableArchiveFile(file, { targetDatabase = database, header: knownHeader = null, preserveActiveSnapshot = false, reportProgress = true } = {}) {
+async function importPortableArchiveFile(file, { targetDatabase = database, header: knownHeader = null, preserveActiveSnapshot = false, reportProgress = true, signal } = {}) {
   if (file.size > MAX_PORTABLE_ARCHIVE_BYTES) throw new Error("Архив больше допустимого размера 4 ГиБ");
-  const header = knownHeader || await inspectPortableArchiveHeader(file, { stopAfterHeader: true });
+  const header = knownHeader || await inspectPortableArchiveHeader(file, { stopAfterHeader: true, signal });
   let lastProgressUpdate = 0;
   const report = (stage, collection, count, total = 0) => {
     const now = performance.now();
@@ -9664,9 +9856,11 @@ async function importPortableArchiveFile(file, { targetDatabase = database, head
   if (reportProgress) progress(null, "Проверка и потоковое чтение файла…", "Импорт базы", "Чтение");
   await targetDatabase.importArchiveEvents(header, readPortableArchiveEvents(file, {
     sourceFormat: header.sourceFormat || "",
+    signal,
     ...(reportProgress ? { onProgress: ({ collection, recordsRead }) => report("Чтение", collection, recordsRead) } : {}),
   }), {
     preserveActiveSnapshot,
+    signal,
     ...(reportProgress ? { onProgress: ({ stage, collection, recordsProcessed, totalRecords }) => {
       if (stage === "validating") report("Проверка", collection, recordsProcessed, totalRecords);
       if (stage === "restoring") report("Запись в базу", collection, recordsProcessed, totalRecords);
@@ -9751,8 +9945,8 @@ let mainAbsenceCache = null;
 async function openMainAbsenceDialog() {
   const scope = state.analyticsSnapshotScope;
   const dialog = $("#detailsDialog");
-  const title = `MAC, отсутствующие в последних ${MAIN_MAC_ABSENCE_WINDOW} Main`;
-  showDialog(dialog, title, '<form class="toolbar" data-main-absence-period><label>С даты<input name="from" type="date"></label><label>По дату<input name="to" type="date"></label><button class="button primary" type="submit">Применить период</button></form><p class="muted">Последние пять Main берутся из выбранного периода. Более ранние снимки помогают найти последнее появление MAC.</p><div data-main-absence-result></div>');
+  const title = "Отсутствуют более чем в пяти файлах от сетевиков";
+  showDialog(dialog, title, '<form class="toolbar" data-main-absence-period><label>С даты<input name="from" type="date"></label><label>По дату<input name="to" type="date"></label><button class="button primary" type="submit">Применить период</button></form><p class="muted">Отчёт ищет MAC, которых нет как минимум в шести последовательных файлах от сетевиков. Более ранние снимки помогают найти последнее появление.</p><div data-main-absence-result></div>');
   const form = dialog.querySelector("[data-main-absence-period]");
   const target = dialog.querySelector("[data-main-absence-result]");
   let generation = 0;
@@ -9761,7 +9955,7 @@ async function openMainAbsenceDialog() {
     const current = () => dialog.open && state.analyticsSnapshotScope === scope && form.isConnected && revision === generation;
     const period = { from: form.elements.from.value, to: form.elements.to.value };
     const signature = JSON.stringify(period);
-    target.innerHTML = '<p data-main-absence-progress role="status">Проверяю сохранённые Main…</p>';
+    target.innerHTML = '<p data-main-absence-progress role="status">Проверяю файлы от сетевиков…</p>';
     const progressElement = target.firstElementChild;
     let report = mainAbsenceCache?.scope === scope && mainAbsenceCache.signature === signature ? mainAbsenceCache.report : null;
     if (!report) {
@@ -9786,11 +9980,11 @@ function renderMainAbsenceReport(target, report, scope, period, comments) {
   const incompleteRecent = report.unknown.filter(({ recent }) => recent);
   if (!report.sufficient || incompleteRecent.length) {
     target.textContent = incompleteRecent.length
-      ? `В ${incompleteRecent.length} из последних пяти снимков нельзя подтвердить состав Main. Подтяните архивы с сохранёнными данными Main.`
-      : `Доступно снимков · ${report.available}. Для отчёта нужны пять последних снимков и хотя бы один более ранний. Можно подтянуть архивы.`;
+    ? `Для ${incompleteRecent.length} из последних шести файлов состав MAC не подтверждён. Подтяните архивы с исходными данными.`
+    : `Доступно файлов · ${report.available}. Для отчёта нужны шесть последних файлов и хотя бы один более ранний. Можно подтянуть архивы.`;
     return;
   }
-  target.innerHTML = `<p data-main-absence-total></p>${report.unknown.length ? '<p class="notice">Часть более ранних снимков без подтверждённого состава Main. Даты последних появлений указаны по подтверждённым данным.</p>' : ""}<div class="toolbar"><label>Поиск<input type="search" data-main-absence-search placeholder="MAC, модель, IP, адрес, помещение"></label><button type="button" class="button secondary" data-main-absence-export>Выгрузить XLSX</button></div><div class="table-scroll"><table class="data-table"><thead><tr><th>MAC</th><th>Устройство</th><th>IP устройства</th><th>Адрес</th><th>Помещение</th><th>Последний Main</th><th>Первый пропуск Main</th><th>${report.unknown.length ? "Нет в последних пяти" : "Нет подряд"}</th><th>Наблюдений в Main</th><th>Комментарий</th></tr></thead><tbody data-main-absence-rows></tbody></table></div><div class="action-row"><button type="button" class="button secondary" data-main-absence-prev>Назад</button><button type="button" class="button secondary" data-main-absence-next>Дальше</button></div>`;
+  target.innerHTML = `<p data-main-absence-total></p>${report.unknown.length ? '<p class="notice">Часть более ранних снимков без подтверждённого состава Main. Даты последних появлений указаны по подтверждённым данным.</p>' : ""}<div class="toolbar"><label>Поиск<input type="search" data-main-absence-search placeholder="MAC, модель, IP, адрес, помещение"></label><button type="button" class="button secondary" data-main-absence-export>Выгрузить XLSX</button></div><div class="table-scroll"><table class="data-table"><thead><tr><th>MAC</th><th>Устройство</th><th>IP устройства</th><th>Адрес</th><th>Помещение</th><th>Последний файл с MAC</th><th>Первый файл без MAC</th><th>${report.unknown.length ? "Подтверждённый минимум" : "Нет подряд"}</th><th>Наблюдений в файлах</th><th>Комментарий</th></tr></thead><tbody data-main-absence-rows></tbody></table></div><div class="action-row"><button type="button" class="button secondary" data-main-absence-prev>Назад</button><button type="button" class="button secondary" data-main-absence-next>Дальше</button></div>`;
   const search = target.querySelector("[data-main-absence-search]");
   const rows = target.querySelector("[data-main-absence-rows]");
   const previous = target.querySelector("[data-main-absence-prev]");
@@ -9801,7 +9995,7 @@ function renderMainAbsenceReport(target, report, scope, period, comments) {
   let matches = report.rows;
   const paint = () => {
     const selected = matches.slice(offset, offset + pageSize);
-    target.querySelector("[data-main-absence-total]").textContent = `Отсутствуют в последних пяти Main · ${report.rows.length.toLocaleString("ru-RU")}. ${selected.length ? `Показано ${offset + 1}–${offset + selected.length} из ${matches.length.toLocaleString("ru-RU")}.` : "Устройств нет."}`;
+    target.querySelector("[data-main-absence-total]").textContent = `Отсутствуют более чем в пяти файлах от сетевиков · ${report.rows.length.toLocaleString("ru-RU")}. ${selected.length ? `Показано ${offset + 1}–${offset + selected.length} из ${matches.length.toLocaleString("ru-RU")}.` : "Устройств нет."}`;
     rows.innerHTML = selected.map((device, position) => {
       const description = [device.manufacturer || device.vendor, device.model, device.deviceType].filter(Boolean).join(" · ");
       const seenAt = device.lastSeen ? new Date(device.lastSeen).toLocaleString("ru-RU") : "—";
@@ -10830,6 +11024,7 @@ function bindEvents() {
   $("#filePreviewInput").addEventListener("change", (event) => prepareFilePreview(event.target.files[0]).catch(reportPreviewError));
   $("#filePreviewSheet").addEventListener("change", (event) => prepareFilePreview(filePreview?.file, event.target.value).catch(reportPreviewError));
   $("#filePreviewRun").addEventListener("click", () => loadFilePreviewPage(true).catch(reportPreviewError));
+  $("#filePreviewExportXlsx").addEventListener("click", () => exportFilePreviewXlsx().catch(reportPreviewError));
   $("#filePreviewNext").addEventListener("click", () => loadFilePreviewPage().catch(reportPreviewError));
   $("#filePreviewReset").addEventListener("click", () => { resetFilePreview(); $("#filePreviewInput").value = ""; });
   const macDialog = $("#macHistoryDialog");
@@ -11052,6 +11247,7 @@ function bindEvents() {
   $("#refreshLegacyDailyStatisticsButton").addEventListener("click", () => renderImportedDailyStatistics().catch(showError));
   $("#refreshApplicationLogButton").addEventListener("click", () => renderApplicationLog().catch(showError));
   $("#chooseDataDirectoryButton").addEventListener("click", () => chooseDataDirectory().catch(showError));
+  $("#disconnectDataDirectoryButton").addEventListener("click", () => disconnectDataDirectory().catch(showError));
   $("#dataDirectoryButton").addEventListener("click", () => reauthorizeDataDirectory().catch(showError));
   const inventoryColumnDialog = $("#inventoryColumnManagerDialog");
   const inventoryColumnToggle = $("#toggleInventoryColumnManager");
@@ -11117,6 +11313,8 @@ function bindEvents() {
   $("#showInventoryMacCandidates").addEventListener("change", () => { state.page = 1; renderDeviceTable().catch(showError); });
   $("#globalSearch").addEventListener("input", () => { $("#showInventoryMacCandidates").checked = false; });
   $("#exportSearchCsvButton").addEventListener("click", () => exportSearchCsv().catch(showError));
+  $("#exportSearchFinalXlsxButton").addEventListener("click", () => exportActiveFinal("xlsx").catch(showError));
+  $("#exportMainOnlyXlsxButton").addEventListener("click", () => exportMainOnlyXlsx().catch(showError));
   $("#exportSearchXlsxButton").addEventListener("click", () => {
     const button = $("#exportSearchXlsxButton");
     button.disabled = true;
@@ -11879,6 +12077,17 @@ $("#dashboardComparisonMode").addEventListener("change", syncDashboardComparison
     const file = input.files?.[0];
     importDatabase(file).catch(showError).finally(() => { input.value = ""; });
   });
+  $("#openDatabaseProfileInput").addEventListener("change", (event) => {
+    const input = event.currentTarget;
+    input.disabled = true;
+    importDatabase(input.files?.[0], { separateProfile: true }).catch(showError).finally(() => {
+      input.value = "";
+      input.disabled = false;
+    });
+  });
+  const disconnectProfileButton = $("#disconnectDatabaseProfileButton");
+  disconnectProfileButton.hidden = !database.name.startsWith("mac-analyzer-pro-next-profile-");
+  disconnectProfileButton.addEventListener("click", disconnectDatabaseProfile);
   $("#importSqliteDatabaseInput").addEventListener("change", (event) => {
     try {
       const { file, walFile } = resolveLegacySQLiteFileSelection(event.target.files);
@@ -12120,6 +12329,12 @@ $("#dashboardComparisonMode").addEventListener("change", syncDashboardComparison
     const absentPageButton = event.target.closest("[data-analytics-absence-page]");
     if (absentPageButton && state.analytics) {
       showAnalyticsAbsencePage(state.analytics, Number(absentPageButton.dataset.analyticsAbsencePage) || 0, false).catch(showError);
+      return;
+    }
+    const unassignedExportButton = event.target.closest("[data-unassigned-device-export]");
+    if (unassignedExportButton && state.analytics) {
+      unassignedExportButton.disabled = true;
+      exportUnassignedDevicesXlsx(state.analytics).catch(showError).finally(() => { unassignedExportButton.disabled = false; });
       return;
     }
     const unassignedPageButton = event.target.closest("[data-unassigned-device-page]");

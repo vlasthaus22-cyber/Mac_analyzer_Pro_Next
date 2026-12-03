@@ -1,5 +1,6 @@
-import { canCompletePhysicalAddress, isFloorOnlyAddress, keyText, normalizeIp, normalizeMac, text } from "./normalize.js";
+import { isFloorOnlyAddress, keyText, normalizeIp, normalizeMac, text } from "./normalize.js";
 import { conflictingStrongFields, visitDeviceMacAddresses } from "./identity.js";
+import { canApplySwitchAddress } from "./ip-mapping.js";
 
 const MIN_SNAPSHOTS = 2;
 const MIN_DEVICES = 3;
@@ -171,11 +172,11 @@ export function buildHistoricalAddressIndex(records = []) {
   return accumulator.finish();
 }
 
-export function applyHistoricalAddress(device, index) {
+export function applyHistoricalAddress(device, index, { rejectConflicts = false } = {}) {
   const switchIp = normalizeIp(device.switchIp);
   const suggestion = switchIp ? index.get(switchIp) : null;
-  if (suggestion?.status !== "confirmed" || !canCompletePhysicalAddress(device.address, suggestion.address)
-    || (text(device.physicalAddress) && !canCompletePhysicalAddress(device.physicalAddress, suggestion.address))) return null;
+  if (suggestion?.status !== "confirmed" || (rejectConflicts && suggestion.alternatives?.length)
+    || !canApplySwitchAddress(device, suggestion.address)) return null;
   device.address = suggestion.address;
   device.fieldSources ||= {};
   device.fieldSources.address = "Historical switch IP mapping";

@@ -608,6 +608,72 @@ if (process.argv.includes("--smartroom-schema-audit-only")) {
   process.exit(0);
 }
 
+if (process.argv.includes("--switch-address-exports-only")) {
+  const check = async (expression, label) => {
+    for (let attempt = 0; attempt < 300; attempt++) {
+      const result = await evaluate(expression);
+      if (result) return result;
+      const error = await evaluate("!document.querySelector('#errorBanner')?.hidden && document.querySelector('#errorBanner')?.textContent");
+      if (error) throw new Error(`${label}: ${error}`);
+      await wait(100);
+    }
+    throw new Error(`${label} timed out`);
+  };
+  await openArchiveDataView();
+  await evaluate("document.querySelector('[data-view=enrichment]').click()");
+  const shared = "02:AD:00:00:32:01";
+  const sameSwitch = "02:AD:00:00:32:02";
+  const otherSwitch = "02:AD:00:00:32:03";
+  const address = "ЦА, Москва, Тестовый проезд 12";
+  await assignInput("#mainFileInput", "network.csv", `MAC;IP;NasIP\n${shared};192.0.2.3;10.92.168.3\n${sameSwitch};192.0.2.4;10.92.168.3\n${otherSwitch};10.92.168.3;10.92.168.4`);
+  await assignInput("#smartroomFileInput", "smartroom.csv", `MAC;IP;Адрес локации;Название комнаты\n${shared};192.0.2.13;${address};Переговорная 1`);
+  await evaluate(`(()=>{window.confirm=()=>true;for(const [role,fields] of Object.entries({main:{mac:0,ip:1,switchIp:2},smartroom:{mac:0,ip:1,address:2,room:3}}))for(const [field,index] of Object.entries(fields)){const select=document.querySelector('[data-mapping-role="'+role+'"][data-mapping-field="'+field+'"]');select.value=String(index);select.dispatchEvent(new Event('change',{bubbles:true}))}document.querySelector('#runEnrichmentButton').click()})()`);
+  await check("document.querySelector('#enrichmentSummary').textContent.includes('адрес по IP из SmartRoom: 1') && !document.querySelector('#runEnrichmentButton').disabled", "Exact switch-IP address assignment");
+  await evaluate(`void Object.defineProperty(window,'showSaveFilePicker',{configurable:true,value:async()=>({createWritable:async()=>{const parts=[];return new WritableStream({write(part){parts.push(part)},close(){window.__networkExport=new Blob(parts)}})}})})`);
+  const workbook = async (selector, sheet = 1) => {
+    await evaluate(`window.__networkExport=null;document.querySelector(${JSON.stringify(selector)}).click()`);
+    await check("Boolean(window.__networkExport)", selector);
+    const bytes = await evaluate("(async()=>Array.from(new Uint8Array(await window.__networkExport.arrayBuffer())))()");
+    return readZipEntries(Buffer.from(bytes)).get(`xl/worksheets/sheet${sheet}.xml`).toString("utf8");
+  };
+  const countRows = (xml) => (xml.match(/<row\b/g) || []).length - 1;
+  await evaluate("document.querySelector('[data-view=search]').click()");
+  const final = await workbook("#exportSearchFinalXlsxButton", 2);
+  if (countRows(final) !== 3 || !final.includes("192.0.2.13") || final.includes(">192.0.2.3<") || !final.includes(address)) throw new Error("Active Final export lost the exact SmartRoom IP or address");
+  const network = await workbook("#exportMainOnlyXlsxButton");
+  if (countRows(network) !== 2 || network.includes(shared) || !network.includes(sameSwitch) || !network.includes(otherSwitch)) throw new Error("Main-only export included SmartRoom or lost Main MACs");
+  await evaluate("document.querySelector('[data-view=analytics]').click()");
+  await check("document.querySelector('#analyticsKpis [data-kpi=withoutRoom] strong')?.textContent.trim()==='2'", "Without-room KPI uses the room field");
+  await evaluate("document.querySelector('#analyticsKpis [data-kpi=withoutRoom]').click()");
+  await check("Boolean(document.querySelector('[data-unassigned-device-export]'))", "Without-room export control");
+  const unassigned = await workbook("[data-unassigned-device-export]");
+  if (countRows(unassigned) !== 2 || unassigned.includes(shared) || !unassigned.includes(address)) throw new Error("Without-room export disagrees with its KPI or lost the inferred address");
+  await evaluate("document.querySelector('#detailsDialog').close();document.querySelector('[data-view=filepreview]').click()");
+  await assignInput("#filePreviewInput", "read-only.csv", `MAC;Примечание клиента\n${sameSwitch};Сохранить исходную колонку\n${otherSwitch};Проверка`);
+  await check("!document.querySelector('#filePreviewExportXlsx').disabled", "Read-only XLSX control");
+  const preview = await workbook("#filePreviewExportXlsx");
+  if (countRows(preview) !== 2 || !preview.includes("Сохранить исходную колонку") || !preview.includes(address)) throw new Error("Read-only workbook lost the original data or the Inventory address");
+  await check("document.querySelector('#databaseStatus').textContent.includes('1 снимок объединения')", "Read-only export keeps Final count");
+
+  const originDb = new URL(target.url).searchParams.get("db");
+  await openArchiveDataView();
+  await evaluate(`(async()=>{const root=await navigator.storage.getDirectory();const folder=await root.getDirectoryHandle("switch-address-smoke-folder",{create:true});Object.defineProperty(window,"showDirectoryPicker",{configurable:true,value:async()=>folder});document.querySelector('#chooseDataDirectoryButton').click()})()`);
+  await check("!document.querySelector('#disconnectDataDirectoryButton').hidden && document.querySelector('#chooseDataDirectoryButton').textContent === 'Сменить папку'", "Attach an isolated data folder");
+  await evaluate("document.querySelector('#disconnectDataDirectoryButton').click()");
+  await check("document.querySelector('#disconnectDataDirectoryButton').hidden && document.querySelector('#autoSaveStatus').textContent.includes('Папка отключена')", "Disconnect the folder and stop autosave");
+  const archive = JSON.stringify({ format: "MAC_ANALYZER_NEXT_ARCHIVE", version: 1, snapshots: [{ id: "separate", name: "Separate", createdAt: "2026-11-02T10:00:00Z", devices: [{ id: "separate-device", mac: "02:AD:00:00:32:04" }] }] });
+  await assignInput("#openDatabaseProfileInput", "separate.madb.json", archive);
+  const profile = await check("document.documentElement?.dataset.appReady==='true' && new URL(location.href).searchParams.get('db')?.startsWith('mac-analyzer-pro-next-profile-') && new URL(location.href).searchParams.get('db')", "Open an isolated portable database");
+  await openArchiveDataView();
+  await check("!document.querySelector('#disconnectDatabaseProfileButton').hidden", "Disconnect button on the isolated profile");
+  await evaluate("document.querySelector('#disconnectDatabaseProfileButton').click()");
+  await check(`document.documentElement?.dataset.appReady==='true' && new URL(location.href).searchParams.get('db')===${JSON.stringify(originDb)} && document.querySelector('#databaseStatus').textContent.includes('3 в активном снимке объединения')`, "Disconnect returns to the original database");
+  console.log(JSON.stringify({ exactSwitchExport: true, finalRows: 3, mainOnlyRows: 2, unassignedRows: 2, readOnlyRows: 2, isolatedProfile: Boolean(profile), ok: true }));
+  await command("Browser.close");
+  socket.close();
+  process.exit(0);
+}
+
 if (process.argv.includes("--address-roster-regression-only")) {
   const address = "Москва, Кутузовский проспект, 32А, второй этаж";
   const macAt = (index) => "02:80:00:00:00:" + index.toString(16).padStart(2, "0");
@@ -769,7 +835,7 @@ if (process.argv.includes("--address-roster-regression-only")) {
     request.onsuccess=()=>{
       const db=request.result;
       const tx=db.transaction(['snapshots','snapshotChunks'],'readwrite');
-      for(let index=0;index<5;index++){
+      for(let index=0;index<6;index++){
         const id='new-period-'+index;
         const createdAt=new Date(Date.now()+(index+1)*3600000).toISOString();
         const device={id:'new-device',mac:'02:20:00:00:00:01',source:'Main',sources:['Main']};
@@ -782,10 +848,10 @@ if (process.argv.includes("--address-roster-regression-only")) {
   })`);
   await reloadDatabaseAndWait(dbName);
   await evaluate("document.querySelector('[data-view=\"analytics\"]').click()");
-  await check("document.querySelector('#archiveAnalyticsStatus').textContent.includes('Доступно снимков · 7') && !document.querySelector('#analyticsArchiveFiles').disabled", "Current period plus selected archives");
+  await check("document.querySelector('#archiveAnalyticsStatus').textContent.includes('Доступно снимков · 8') && !document.querySelector('#analyticsArchiveFiles').disabled", "Current period plus selected archives");
   await check("!document.querySelector('#dashboardFleetTrend').hidden && document.querySelector('[data-chart-data=totalChart]')", "Fleet history is rendered from snapshot metadata");
   await evaluate("document.querySelector('[data-chart-data=totalChart]').open=true");
-  await check("document.querySelectorAll('[data-chart-data=totalChart] tbody tr').length===7 && document.querySelector('[data-chart-data=totalChart] tbody').textContent.includes('new-period-4')", "Chart table keeps every snapshot and its full name");
+  await check("document.querySelectorAll('[data-chart-data=totalChart] tbody tr').length===8 && document.querySelector('[data-chart-data=totalChart] tbody').textContent.includes('new-period-5')", "Chart table keeps every snapshot and its full name");
   await evaluate("document.querySelector('#openMainAbsenceButton').click()");
   await check("document.querySelector('[data-main-absence-total]')?.textContent.includes(' · 104')", "Report lists absent Main devices");
   await evaluate(`(()=>{const search=document.querySelector('[data-main-absence-search]');search.value=${JSON.stringify(macAt(2))};search.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[data-main-absence-detail]').click()})()`);
@@ -800,15 +866,15 @@ if (process.argv.includes("--address-roster-regression-only")) {
   const absenceExport = workbook.get("xl/worksheets/sheet1.xml").toString("utf8");
   if ((absenceExport.match(/<row\b/g) || []).length !== 2 || !absenceExport.includes("Проверить порт") || !absenceExport.includes("new-period-0")) throw new Error("Filtered absence workbook lost the saved comment or first missing snapshot");
   await evaluate("(()=>{const form=document.querySelector('[data-main-absence-period]');form.elements.to.value='2000-01-01';form.requestSubmit()})()");
-  await check("document.querySelector('[data-main-absence-result]').textContent.includes('Доступно снимков · 0')", "Date filter excludes later snapshots");
+  await check("document.querySelector('[data-main-absence-result]').textContent.includes('Доступно файлов · 0')", "Date filter excludes later snapshots");
   await evaluate("(()=>{const form=document.querySelector('[data-main-absence-period]');form.elements.to.value='';form.requestSubmit()})()");
   await check("[...document.querySelectorAll('[data-main-absence-comment]')].some(node=>node.textContent==='Проверить порт')", "Comment survives report reload");
   await check("document.querySelector('#dashboardKnownMainMacs').textContent.includes('105 / 1')", "Lifetime and latest Main MAC counts");
   await evaluate("document.querySelector('#detailsDialog').close();document.querySelector('#clearAnalyticsArchiveFiles').click()");
-  await check("document.querySelector('#clearAnalyticsArchiveFiles').hidden && [...document.querySelector('#currentSnapshotSelect').options].filter(option=>option.value).length===5", "Disconnecting archives restores current period");
+  await check("document.querySelector('#clearAnalyticsArchiveFiles').hidden && [...document.querySelector('#currentSnapshotSelect').options].filter(option=>option.value).length===6", "Disconnecting archives restores current period");
   await reloadDatabaseAndWait(dbName);
-  await check("document.querySelector('#clearAnalyticsArchiveFiles').hidden && [...document.querySelector('#currentSnapshotSelect').options].filter(option=>option.value).length===5", "Detached archives stay hidden after restart");
-  console.log("browser smoke: five new Main snapshots retain current data; selected file archives supply all 104 missing MACs and full historical addresses");
+  await check("document.querySelector('#clearAnalyticsArchiveFiles').hidden && [...document.querySelector('#currentSnapshotSelect').options].filter(option=>option.value).length===6", "Detached archives stay hidden after restart");
+  console.log("browser smoke: six new Main snapshots retain current data; selected file archives supply all 104 missing MACs and full historical addresses");
   console.log(JSON.stringify({addressRosterRegression:true,mainCount:104,pageTwo,missing,ambiguous,archived,reloaded,ok:true}));
   await command("Browser.close");
   socket.close();
@@ -6856,8 +6922,8 @@ await evaluate(`(async()=>{
     ['main_2026-10-16.csv','CallingStationID;NasIP;NasPortID;B_ReceiptTime;Device ID\\n00:11:22:33:44:51;10.0.0.1;99;16.10.2026 10:00:00;DEV-51\\n00:11:22:33:44:53;10.0.0.1;3;16.10.2026 10:01:00;DEV-53']
   ]);
   setFiles('#batchSmartroomInput',[
-    ['smartroom_2026-10-15.csv','MAC;Производитель;Модель\\n00:11:22:33:44:51;Vendor;Model A'],
-    ['smartroom_2026-10-17.csv','MAC;Производитель;Модель;ТБ;Город;Площадка;Этаж;Помещение;Адрес локации\\n00:11:22:33:44:53;Vendor;Model B;ЦА;Москва;Кутузовский;3;Переговорная 1;Кутузовский 1']
+    ['smartroom_2026-10-15.csv','MAC;Производитель;Модель;Помещение;Адрес локации\\n00:11:22:33:44:51;Vendor;Model A;ЦА, Москва, Кутузовский, 3, Переговорная 1;Кутузовский 1\\n00:11:22:33:44:52;Vendor;Model B;ЦА, Москва, Кутузовский, 3, Переговорная 1;Кутузовский 1'],
+    ['smartroom_2026-10-17.csv','MAC;Производитель;Модель;ТБ;Город;Площадка;Этаж;Помещение;Адрес локации\\n00:11:22:33:44:51;Vendor;Model A;ЦА;Москва;Кутузовский;3;Переговорная 1;Кутузовский 1\\n00:11:22:33:44:53;Vendor;Model B;ЦА;Москва;Кутузовский;3;Переговорная 1;Кутузовский 1']
   ]);
   setFiles('#batchDdIoInput',[
     ['ddio_2026-10-15.csv','Column2;Column3;Column9;Column10\\n192.168.5.51;00-11-22-33-44-51;;'],
@@ -7110,7 +7176,10 @@ if (changedRoomDialog.rooms[0]?.loadButton) {
     if (rosterReady) break;
   }
   const rosterState = await evaluate("document.querySelector('#detailsDialog [data-dialog-content]')?.textContent||''");
-  if (!rosterReady || !rosterState.includes("Состав снимка объединения")) throw new Error("Expanded all-changed room did not load its Final roster: " + rosterState);
+  if (!rosterReady || !rosterState.includes("Состав снимка объединения")) {
+    const error = await evaluate("document.querySelector('#errorBanner')?.textContent.trim()");
+    throw new Error("Expanded all-changed room did not load its Final roster: " + rosterState + " / " + error);
+  }
 }
 const chartGroupState = await evaluate("(()=>{const groups=[...document.querySelectorAll('#analyticsView .analytics-groups > details.analytics-group')];return{labels:groups.map((group)=>group.querySelector('summary span')?.textContent.trim()||''),canCollapse:groups[0]?.querySelector('summary')?.tagName==='SUMMARY'}})()");
 if (chartGroupState.labels.join("|") !== "Динамика сети|Состав и качество данных|Расширенная аналитика" || !chartGroupState.canCollapse) throw new Error("Dashboard chart groups are not compact/collapsible: " + JSON.stringify(chartGroupState));

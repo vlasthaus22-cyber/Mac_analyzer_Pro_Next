@@ -85,8 +85,9 @@ export async function getDirectoryArchiveFile(handle) {
   return file;
 }
 
-export async function writeDirectoryArchive(handle, stream, { maxBytes = MAX_DIRECTORY_ARCHIVE_BYTES } = {}) {
+export async function writeDirectoryArchive(handle, stream, { maxBytes = MAX_DIRECTORY_ARCHIVE_BYTES, signal } = {}) {
   return withDirectoryFileLock(handle, PORTABLE_ARCHIVE_FILENAME, async () => {
+    signal?.throwIfAborted();
     const fileHandle = await handle.getFileHandle(PORTABLE_ARCHIVE_FILENAME, { create: true });
     const writable = await fileHandle.createWritable();
     try {
@@ -98,7 +99,7 @@ export async function writeDirectoryArchive(handle, stream, { maxBytes = MAX_DIR
           controller.enqueue(chunk);
         },
       }));
-      await limited.pipeTo(writable);
+      await limited.pipeTo(writable, { signal });
     } catch (error) {
       try { await writable.abort(error); } catch { /* Preserve the original write error. */ }
       throw error;
@@ -106,12 +107,13 @@ export async function writeDirectoryArchive(handle, stream, { maxBytes = MAX_DIR
   });
 }
 
-export async function writeDirectoryFile(handle, fileName, stream, { maxBytes = MAX_DIRECTORY_ARCHIVE_BYTES } = {}) {
+export async function writeDirectoryFile(handle, fileName, stream, { maxBytes = MAX_DIRECTORY_ARCHIVE_BYTES, signal } = {}) {
   if (!handle || typeof handle.getFileHandle !== "function") throw new TypeError("Для записи нужен разрешённый дескриптор папки");
   const safeName = String(fileName || "");
   if (!/^[a-z0-9_-]+\.xlsx$/i.test(safeName)) throw new TypeError("Недопустимое имя локального XLSX файла");
   if (!stream || typeof stream.pipeThrough !== "function") throw new TypeError("Для записи нужен поток файла");
   return withDirectoryFileLock(handle, safeName, async () => {
+    signal?.throwIfAborted();
     try {
       await handle.getFileHandle(safeName, { create: false });
       throw new Error(`Файл ${safeName} уже существует; перезапись запрещена`);
@@ -129,7 +131,7 @@ export async function writeDirectoryFile(handle, fileName, stream, { maxBytes = 
           controller.enqueue(chunk);
         },
       }));
-      await limited.pipeTo(writable);
+      await limited.pipeTo(writable, { signal });
       return { fileName: safeName, bytesWritten };
     } catch (error) {
       try { await writable.abort(error); } catch { /* Preserve the original write error. */ }

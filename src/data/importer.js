@@ -499,6 +499,9 @@ async function* jsonTokenChunks(file, encoding, signal) {
   let inString = false;
   let escaped = false;
   let primitive = "";
+  const stringSpan = /[^"\\]+/y;
+  const primitiveSpan = /[^{}[\],:\t\r\n ]+/y;
+  const whitespace = /[\t\r\n ]+/y;
   const consume = function* (chunk) {
     const emitPrimitive = () => {
       if (!primitive) return null;
@@ -506,12 +509,21 @@ async function* jsonTokenChunks(file, encoding, signal) {
       primitive = "";
       return { type: "value", value };
     };
-    for (const char of chunk) {
+    let position = 0;
+    while (position < chunk.length) {
+      const char = chunk[position];
       if (inString) {
-        if (stringRaw.length >= IMPORT_LIMITS.cellCharacters + 2) {
+        let end = position + 1;
+        if (!escaped && char !== '"' && char !== "\\") {
+          stringSpan.lastIndex = position;
+          stringSpan.test(chunk);
+          end = stringSpan.lastIndex;
+        }
+        if (stringRaw.length + end - position > IMPORT_LIMITS.cellCharacters + 2) {
           throw new Error(`JSON: значение ячейки превышает ${IMPORT_LIMITS.cellCharacters.toLocaleString("ru-RU")} символов`);
         }
-        stringRaw += char;
+        stringRaw += chunk.slice(position, end);
+        position = end;
         if (escaped) escaped = false;
         else if (char === "\\") escaped = true;
         else if (char === '"') {
@@ -522,20 +534,27 @@ async function* jsonTokenChunks(file, encoding, signal) {
         }
         continue;
       }
-      if (primitive) {
-        if (char === "{" || char === "}" || char === "[" || char === "]" || char === "," || char === ":" || /[\t\r\n ]/.test(char)) {
-          const token = emitPrimitive();
-          if (token) yield token;
-        } else {
-          if (primitive.length >= IMPORT_LIMITS.cellCharacters) throw new SyntaxError("JSON: слишком длинное числовое значение");
-          primitive += char;
-          continue;
-        }
+      const punctuation = char === "{" || char === "}" || char === "[" || char === "]" || char === "," || char === ":";
+      whitespace.lastIndex = position;
+      const space = whitespace.test(chunk);
+      if (primitive && (punctuation || space)) yield emitPrimitive();
+      if (space) {
+        position = whitespace.lastIndex;
+      } else if (char === '"' && !primitive) {
+        inString = true;
+        stringRaw = '"';
+        position++;
+      } else if (punctuation) {
+        yield { type: char };
+        position++;
+      } else {
+        primitiveSpan.lastIndex = position;
+        primitiveSpan.test(chunk);
+        const end = primitiveSpan.lastIndex;
+        if (primitive.length + end - position > IMPORT_LIMITS.cellCharacters) throw new SyntaxError("JSON: слишком длинное числовое значение");
+        primitive += chunk.slice(position, end);
+        position = end;
       }
-      if (char === '"') { inString = true; stringRaw = '"'; }
-      else if (char === "{" || char === "}" || char === "[" || char === "]" || char === "," || char === ":") yield { type: char };
-      else if (/[\t\r\n ]/.test(char)) continue;
-      else primitive = char;
     }
   };
   for await (const bytes of fileByteChunks(file, 64 * 1024, signal)) {
@@ -760,6 +779,10 @@ async function* portableSnapshotEvents(reader, ordinal, signal, onProgress, firs
     key = await reader.take();
   }
   if (key?.type !== "}" || !devicesFound || typeof metadata.id !== "string" || !metadata.id) throw new Error("Некорректная структура Final в архиве");
+  if (metadata.smartroomMacEvidence !== undefined && (typeof metadata.smartroomMacEvidence !== "string"
+    || metadata.smartroomMacEvidence.length % 12 || !/^[0-9a-f]*$/i.test(metadata.smartroomMacEvidence))) {
+    throw new Error("В архиве повреждён список MAC из SmartRoom");
+  }
   const suppliedDeviceCount = metadata.deviceCount;
   const suppliedChunkCount = metadata.chunkCount;
   if (suppliedDeviceCount !== undefined && Number(suppliedDeviceCount) !== deviceCount) throw new Error(`Архив Final ${metadata.id}: число устройств не совпадает`);

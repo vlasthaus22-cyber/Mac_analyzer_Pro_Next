@@ -78,8 +78,8 @@ test("full backup carries month markers to a new profile and later exports omit 
   assert.equal(thirdArchive.externalArchiveMarkers, undefined);
 });
 
-test("absence requires five Main misses, ignores SmartRoom-only presence, and retains the latest known record", async () => {
-  const snapshots = Array.from({ length: 8 }, (_, index) => ({ id: String(index), createdAt: `2026-11-0${index + 1}`, mainUniqueMacs: index < 3 ? 2 : 1 }));
+test("absence requires more than five Main misses, ignores SmartRoom-only presence, and retains the latest known record", async () => {
+  const snapshots = Array.from({ length: 9 }, (_, index) => ({ id: String(index), createdAt: `2026-11-0${index + 1}`, mainUniqueMacs: index < 3 ? 2 : 1 }));
   const visit = async (id, consume) => {
     const index = Number(id);
     consume([{ mac: present, source: "Main" }, { ...details, model: index === 2 ? "Latest" : "Old", source: index < 3 ? "Main" : "SmartRoom" }]);
@@ -89,12 +89,15 @@ test("absence requires five Main misses, ignores SmartRoom-only presence, and re
   assert.equal(report.rows.length, 1);
   assert.deepEqual(
     [report.rows[0].mac, report.rows[0].snapshotId, report.rows[0].model, report.rows[0].address, report.rows[0].ip, report.rows[0].room, report.rows[0].missingSnapshots, report.rows[0].appearances],
-    [gone, "2", "Latest", details.address, details.ip, "301", 5, 3],
+    [gone, "2", "Latest", details.address, details.ip, "301", 6, 3],
   );
-  assert.equal((await mainMacAbsenceReport(snapshots.slice(0, 7), visit)).rows.length, 0, "four misses are below threshold");
-  const mismatch = await mainMacAbsenceReport(snapshots.map((row, index) => index === 7 ? { ...row, mainUniqueMacs: 3 } : row), visit);
+  assert.equal((await mainMacAbsenceReport(snapshots.slice(0, 8), visit)).rows.length, 0, "five misses are below threshold");
+  const sourceKey = JSON.stringify({ sources: [{ role: "main", name: "same-file", lastModified: 1, sha256: "digest" }] });
+  const reprocessed = snapshots.map((row, index) => index >= 7 ? { ...row, sourceKey } : row);
+  assert.equal((await mainMacAbsenceReport(reprocessed, visit)).rows.length, 0, "reprocessing one Main must not add another miss");
+  const mismatch = await mainMacAbsenceReport(snapshots.map((row, index) => index === 8 ? { ...row, mainUniqueMacs: 3 } : row), visit);
   assert.equal(mismatch.rows.length, 0, "an incomplete recent Main cannot prove absence");
-  assert.equal(mismatch.unknown[0].id, "7");
+  assert.equal(mismatch.unknown[0].id, "8");
 });
 
 test("SmartRoom reserves the uniquely labelled location ID even when the sheet also contains a generic SmartRoom ID", () => {
@@ -105,14 +108,14 @@ test("SmartRoom reserves the uniquely labelled location ID even when the sheet a
 });
 
 test("the selected date window excludes future observations and exports the last Main, first miss and saved comment", async () => {
-  const snapshots = Array.from({ length: 8 }, (_, i) => ({
+  const snapshots = Array.from({ length: 9 }, (_, i) => ({
     id: String(i), name: "Main-" + i, createdAt: new Date(2026, 10, i + 1, 12).toISOString(),
-    mainUniqueMacs: i === 0 || i === 6 ? 1 : 0,
+    mainUniqueMacs: i === 0 || i === 7 ? 1 : 0,
   }));
-  const visit = async (id, accept) => accept(id === "0" || id === "6" ? [details] : []);
-  const period = { from: "2026-11-02", to: "2026-11-06" };
+  const visit = async (id, accept) => accept(id === "0" || id === "7" ? [details] : []);
+  const period = { from: "2026-11-02", to: "2026-11-07" };
   const report = await mainMacAbsenceReport(snapshots, visit, period);
-  assert.equal(report.available, 5);
+  assert.equal(report.available, 6);
   assert.equal(report.rows.length, 1);
   assert.equal(report.rows[0].snapshotName, "Main-0");
   assert.equal(report.rows[0].firstMissing.name, "Main-1");

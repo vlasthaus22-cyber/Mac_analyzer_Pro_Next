@@ -802,11 +802,11 @@ test("data-directory archive restores after the first screen and preserves the a
   assert.ok(databaseOpen >= 0 && databaseOpen < restoreCall, "open IndexedDB before checking the retained directory handle");
   const ready = bootstrap.indexOf('document.documentElement.dataset.appReady = "true"');
   assert.ok(finalRecovery < ready && ready < restoreCall, "show the local Final before archive maintenance");
-  assert.match(restore, /state\.dataDirectoryHandle = await database\.dataDirectoryHandle\(\)/);
-  assert.match(restore, /state\.dataDirectoryPermission = await queryDirectoryPermission\(state\.dataDirectoryHandle\)/);
+  assert.match(restore, /const handle = await database\.dataDirectoryHandle\(\)[\s\S]*?state\.dataDirectoryHandle = handle/);
+  assert.match(restore, /const permission = await queryDirectoryPermission\(handle\)[\s\S]*?state\.dataDirectoryPermission = permission/);
   assert.match(readFileSync("src/data/data-directory.js", "utf8"), /async function queryDirectoryPermission\(handle\)\s*\{[^}]*try\s*\{[^}]*await handle\.queryPermission\(\{ mode: "readwrite" \}\)[^}]*\}\s*catch\s*\{[^}]*return "unavailable"/);
-  assert.ok(restore.indexOf("if (state.dataDirectoryPermission !== \"granted\") return false") < restore.indexOf("getDirectoryArchiveFile(state.dataDirectoryHandle)"));
-  assert.match(restore, /await importPortableArchiveFile\(file, \{ preserveActiveSnapshot: true, reportProgress: !skipUnchanged \}\)/);
+  assert.ok(restore.indexOf("if (state.dataDirectoryPermission !== \"granted\") return false") < restore.indexOf("getDirectoryArchiveFile(handle)"));
+  assert.match(restore, /await importPortableArchiveFile\(file, \{ preserveActiveSnapshot: true, reportProgress: !skipUnchanged, signal \}\)/);
   assert.match(restore, /Автовосстановление не выполнено; файл не перезаписан/);
   assert.doesNotMatch(restore, /clearFinalHistory|deleteSnapshot|deleteDatabase/);
 });
@@ -815,7 +815,7 @@ test("directory archive sync serializes writes and retries when IndexedDB change
   const app = readFileSync("src/app.js", "utf8");
   const once = app.slice(app.indexOf("async function synchronizeDataDirectoryArchiveOnce()"), app.indexOf("\nfunction synchronizeDataDirectoryArchive()"));
   assert.match(app, /runCoalescedTask\(state, synchronizeDataDirectoryArchiveOnce,\s*\{\s*runningKey: "dataDirectorySyncing",\s*pendingKey: "dataDirectorySyncRequested"/);
-  assert.match(once, /await writeDirectoryArchive\(handle, portableDatabaseArchiveStream\(\)\)/);
+  assert.match(once, /await writeDirectoryArchive\(handle, portableDatabaseArchiveStream\(\), \{ signal \}\)/);
   assert.match(app, /function portableDatabaseArchiveOptions\(\)\s*\{\s*return\s*\{\s*readLegacyTaskQueueFile:\s*\(source, observation\) => readLegacyTaskQueueFileFromSQLite\(source, observation\)/);
   assert.match(app, /database\.createLocalArchive\(\$\("#localArchiveName"\)\.value, \{\s*\.\.\.portableDatabaseArchiveOptions\(\),/);
   assert.match(once, /if \(handle !== state\.dataDirectoryHandle\)\s*\{\s*state\.dataDirectorySyncRequested = true;/);
@@ -834,7 +834,7 @@ test("portable app schedules streaming Final XLSX autosaves only through the gra
   const autoSaveModule = readFileSync("src/core/auto-save.js", "utf8");
   assert.match(autoSaveModule, /export function isAutoSaveDue\(/);
   assert.match(app, /state\.dataDirectoryPermission = await queryDirectoryPermission\(handle\)/);
-  assert.match(app, /writeDirectoryFile\(handle, fileName, createXlsxWorkbookStream\(sheets\)\)/);
+  assert.match(app, /writeDirectoryFile\(handle, fileName, createXlsxWorkbookStream\(sheets\), \{ signal \}\)/);
   assert.match(app, /const columns = inventoryOutputColumns\(\)/);
   assert.match(app, /createSnapshotXlsxSheets\(database, state\.activeSnapshot, columns\)/);
   assert.match(app, /снимок объединения остаётся в IndexedDB/);
@@ -1262,7 +1262,7 @@ test("streamed Main and SmartRoom keep the identity index on disk outside bounde
   assert.match(enrichment, /const smartroomInputIsEmpty = Array\.isArray\(smartroomRows\) && smartroomRows\.length === 0/);
   assert.match(enrichment, /rowCount: mainDevices\.length, identityIndex: smartroomInputIsEmpty \? null : await buildIdentityIndexAsync\(mainDevices, \{ signal \}\)/);
   assert.match(enrichment, /signal, !smartroomInputIsEmpty\)/);
-  assert.match(enrichment, /enrichSmartroom\(devices, smartroomRows,[\s\S]*?fieldSettings, configuredComparisonSettings, main\.identityIndex, signal, smartroomExactMac\)/);
+  assert.match(enrichment, /enrichSmartroom\(devices, smartroomRows,[\s\S]*?fieldSettings, configuredComparisonSettings, main\.identityIndex, signal, smartroomExactMac,[\s\S]*?smartroomMacs\)/);
   assert.ok(smartroom.replaceAll("\r\n", "\n").includes("index.tokens.clear();\n  await devices.finalize?.(devices.count);\n  if (exactMac)"));
 });
 
@@ -1505,7 +1505,7 @@ test("the application opens one shared current IndexedDB version without a legac
   assert.match(database, /createIndex\("by_identity_lookup", "identityLookupKeys", \{ unique: false, multiEntry: true \}\)/);
   assert.match(database, /indexedDB\.open\(this\.name, DB_VERSION\)/);
   assert.equal((database.match(/indexedDB\.open\(/g) || []).length, 1);
-  assert.match(app, /import \{ Database, database \} from "\.\/data\/database\.js"/);
+  assert.match(app, /import \{ Database, database, databaseNameFromSearch \} from "\.\/data\/database\.js"/);
   assert.match(diagnostics, /runBrowserDiagnostics\(\{ database,/);
   assert.doesNotMatch(app, /indexedDB\.open\([^,]+,\s*4\)/);
 });
@@ -2489,7 +2489,7 @@ test("enrichment resolves the active Previous Final through the bounded identity
 test("enrichment bounds large current-room lookups and releases Smartroom and DDIO indexes after use", () => {
   const enrichment = readFileSync("src/core/enrichment.js", "utf8");
   const app = readFileSync("src/app.js", "utf8");
-  const roomLookup = enrichment.slice(enrichment.indexOf("const currentRoomTargets = await collectCurrentSmartroomRoomTargets"), enrichment.indexOf("await progress(58, \"Использование предыдущего снимка объединения\")"));
+  const roomLookup = enrichment.slice(enrichment.indexOf("const currentRoomTargets ="), enrichment.indexOf("await progress(58, \"Использование предыдущего Final\")"));
   assert.match(enrichment, /MAX_CURRENT_ROOM_TARGET_IDS = 10_000/);
   assert.match(enrichment, /targetIds\.size >= maxTargets[\s\S]*?targetIds\.clear\(\)[\s\S]*?return false[\s\S]*?return exceeded \? null : targetIds/);
   assert.match(roomLookup, /canOffloadCurrentRoomIndex[\s\S]*?appendCurrentRoomEvidencePage\(rows\)[\s\S]*?currentRoomEvidenceForIds\(\[\.\.\.keys\]\)[\s\S]*?roomIndex\.clear\(\)/);
@@ -2640,7 +2640,7 @@ test("historical Smartroom room mappings are fetched only for devices needing a 
   assert.match(enrichment, /async function loadDeviceIndexInBatches\(devices, needsLookup, keyFor, loadIndex, \{ retain = true, apply = null, pageKeyFor = null, signal \} = \{\}\)[\s\S]*?forEachDevicePage\(devices, async \(rows\)[\s\S]*?keys\.add\(key\)[\s\S]*?loadIndex\(\[\.\.\.keys\], \{ signal \}\)[\s\S]*?pageKeyFor\(key\)[\s\S]*?writeBack: \(_rows, result\) => Boolean\(apply && result\?\.changed === true\)/);
   assert.match(enrichment, /applyVendorDetectionAsync\(devices,\s*\{\s*\.\.\.detectorSettings,\s*inferenceProfile: historySettings\.precedenceProfile,\s*\}, \{ signal \}\)/);
   assert.match(enrichment, /loadDeviceIndexInBatches\([\s\S]*?\(device\) => !text\(device\.room\) && text\(device\.smartroomId\)/);
-  assert.match(enrichment, /loadDeviceIndexInBatches\([\s\S]*?\(device\) => \(!text\(device\.address\) \|\| isFloorOnlyAddress\(device\.address\)\) && text\(device\.switchIp\)/);
+  assert.match(enrichment, /loadDeviceIndexInBatches\([\s\S]*?\(device\) => historicalAddressAllowed\(device\) && \(!text\(device\.address\) \|\| isFloorOnlyAddress\(device\.address\)\) && text\(device\.switchIp\)/);
   assert.doesNotMatch(app, /buildSmartroomRoomIndex\(await database\.smartroomRoomMappings\(\)\)/);
 });
 
@@ -3117,7 +3117,7 @@ test("unassigned analytics details load bounded pages instead of retaining a ful
   assert.match(app, /\[data-unassigned-device-page\]/);
   assert.match(database, /async loadSnapshotUnassignedRoomPage/);
   assert.match(database, /const matchesFilters = createDashboardDeviceMatcher\(filters\)/);
-  assert.match(database, /!matchesFilters\(device\) \|\| !uniqueDevice\(device\) \|\| hasKnownRoom\(device\)\) continue/);
+  assert.match(database, /matchesFilters\(device\) && uniqueDevice\(device\) && !hasKnownRoom\(device\)\) yield device/);
   assert.match(renderer, /data-unassigned-device-page=/);
 });
 
@@ -3129,6 +3129,7 @@ test("room change coverage keeps counts and loads the complete roster from Final
   assert.doesNotMatch(analytics, /devices: room\.devices/);
   assert.match(app, /async function loadRoomCoveragePage\(analytics, roomKey, page\)/);
   assert.match(app, /database\.loadSnapshotRoomAnomalyPage\(snapshotId, \{ roomKey, page, limit: 100, filters: analytics\.dashboardFilters \}\)/);
+  assert.match(app, /database\.loadSnapshotRoomCoveragePage\(snapshotId, \{ queryId: analytics\.roomChangeIndex\.queryId, roomKey, page, limit: 100 \}\)/);
   assert.match(app, /state\.analyticsRoomCoveragePages = \{ \[roomKey\]: \{ \.\.\.current, loading: true \} \}/);
   assert.match(app, /loadRoomCoveragePage\([\s\S]*?roomCoveragePageButton\.dataset\.roomCoveragePage/);
   assert.match(renderer, /data-room-coverage-page=/);
@@ -3395,8 +3396,8 @@ test("portable archive import validates its header and streams events into remov
   assert.match(app, /importPortableArchiveFile\(file, \{ targetDatabase: profileDatabase, header \}\)/);
   assert.match(app, /profileUrl\.searchParams\.set\("db", profileName\)[\s\S]*?location\.assign\(profileUrl\.href\)/);
   assert.match(database, /PROFILE_DB_NAME_PATTERN/);
-  assert.match(app, /getDirectoryArchiveFile\(state\.dataDirectoryHandle\)/);
-  assert.match(app, /await importPortableArchiveFile\(file, \{ preserveActiveSnapshot: true, reportProgress: !skipUnchanged \}\)/);
+  assert.match(app, /getDirectoryArchiveFile\(handle\)/);
+  assert.match(app, /await importPortableArchiveFile\(file, \{ preserveActiveSnapshot: true, reportProgress: !skipUnchanged, signal \}\)/);
   const archiveImport = app.slice(app.indexOf("async function importPortableArchiveFile("), app.indexOf("\nasync function ", app.indexOf("async function importPortableArchiveFile(")));
   assert.doesNotMatch(archiveImport, /JSON\.parse\(await file\.text\(\)\)/);
   assert.match(importer, /export async function\* readPortableArchiveEvents/);
@@ -3604,7 +3605,7 @@ test("large analysis and comparison JSON exports use the bounded writer and Save
   assert.match(databaseExport, /\.madb\.json/);
   assert.match(databaseExport, /streamToDiskOnly: true/);
   assert.match(databaseExport, /База JSON записана потоково на диск/);
-  assert.match(app, /async function importDatabase\(file\)[\s\S]*?inspectPortableArchiveHeader\(file, \{ stopAfterHeader: true \}\)[\s\S]*?importPortableArchiveFile\(file, \{ header \}\)/);
+  assert.match(app, /async function importDatabase\(file, \{ separateProfile = false \} = \{\}\)[\s\S]*?inspectPortableArchiveHeader\(file, \{ stopAfterHeader: true \}\)[\s\S]*?importPortableArchiveFile\(file, \{ header \}\)/);
   assert.match(app, /importDatabaseInput"\)\.addEventListener\("change", \(event\) => \{[\s\S]*?finally\(\(\) => \{ input\.value = ""; \}\)/);
   const html = readFileSync("index.html", "utf8");
   assert.match(html, /Скачать базу в JSON \(\.madb\.json\)/);
@@ -3747,7 +3748,7 @@ test("source-key reuse includes a bounded streaming digest of each imported file
   const digest = readFileSync("src/core/incremental-sha256.js", "utf8");
   const sourceKey = readFileSync("src/core/source-key.js", "utf8");
   assert.match(app, /sourceDigests\[role\] = await sha256File\(file/);
-  assert.match(app, /buildSourceKey\(\{ strategy, files, mappings, sourceDigests, mergeVersion: 2 \}\)/);
+  assert.match(app, /buildSourceKey\(\{ strategy, files, mappings, sourceDigests, mergeVersion: 3 \}\)/);
   assert.match(sourceKey, /sha256: String\(sourceDigests\[role\] \|\| ""\)/);
   assert.match(digest, /file\.slice\(offset, Math\.min\(fileSize, offset \+ chunkSize\)\)\.arrayBuffer\(\)/);
   assert.match(digest, /typeof file\?\.stream === "function"/);
