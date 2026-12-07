@@ -24,7 +24,7 @@ import { DEFAULT_COMPARISON_SETTINGS, normalizeComparisonSettings, resolveConfig
 import { DEFAULT_HISTORY_ENRICHMENT_SETTINGS, normalizeHistoryEnrichmentSettings } from "./history-enrichment-settings.js";
 import { trimComparisonDeviceInPlace } from "./compact-final-analytics.js";
 import { assertBrowserHeapReserve } from "./import-limits.js";
-import { applyCurrentSwitchAddress, applyIpMapping, createIpMappingIndex, DEFAULT_IP_ENRICHMENT_SETTINGS, normalizeIpEnrichmentSettings, observeCurrentSwitchAddress } from "./ip-mapping.js";
+import { applyCurrentSwitchAddress, applyIpMapping, createIpMappingIndex, DEFAULT_IP_ENRICHMENT_SETTINGS, isObservedSwitchAddress, normalizeIpEnrichmentSettings, observeCurrentSwitchAddress } from "./ip-mapping.js";
 
 export { applyDdIoIp, buildDdIoIndex, buildDdIoIndexFromRows };
 
@@ -647,7 +647,7 @@ async function createMainDevicesInStage(rows, mapping, diagnostics, enrichmentFi
   return { devices: deviceStore, rowCount: rowIndex, identityIndex: { tokens: new Map() } };
 }
 
-function applyPreviousFinal(device, previousIndex, diagnostics, enrichmentFieldSettings, previousUseCounts = null, currentSmartroomOnly = false) {
+function applyPreviousFinal(device, previousIndex, diagnostics, enrichmentFieldSettings, previousUseCounts = null, currentSmartroomOnly = false, restrictInferredAddresses = false) {
   const result = findIdentityMatch(device, previousIndex);
   if (result.status !== "matched") return false;
   recordIdentityConflicts(diagnostics, "Previous Final", "", result);
@@ -658,9 +658,13 @@ function applyPreviousFinal(device, previousIndex, diagnostics, enrichmentFieldS
     const after = keyText(device[field]);
     return before && after && before !== after && !(field === "address" && (isFloorOnlyAddress(before) || isFloorOnlyAddress(after)));
   }) || (normalizeIp(previous.switchIp) && normalizeIp(device.switchIp) && normalizeIp(previous.switchIp) !== normalizeIp(device.switchIp));
+  let skipFields = currentSmartroomOnly ? CURRENT_LOCATION_FIELDS : differentLocation ? LOCATION_MERGE_FIELDS : undefined;
+  if (!skipFields && restrictInferredAddresses) {
+    skipFields = new Set(["address", "physicalAddress"].filter((field) => !isObservedSwitchAddress(previous, field)));
+  }
   mergeDevice(device, previous, "Previous Final", {
     enrichmentFieldSettings,
-    skipFields: currentSmartroomOnly ? CURRENT_LOCATION_FIELDS : differentLocation ? LOCATION_MERGE_FIELDS : undefined,
+    skipFields,
   });
   if (previousUseCounts) {
     previousUseCounts[result.position] -= 1;
@@ -1156,6 +1160,7 @@ export async function enrich(options = {}) {
     historyEnrichmentSettings = DEFAULT_HISTORY_ENRICHMENT_SETTINGS,
     enrichmentFieldSettings = DEFAULT_ENRICHMENT_FIELD_SETTINGS,
     comparisonSettings = DEFAULT_COMPARISON_SETTINGS,
+    restrictInferredAddresses = false,
     deviceStore = null,
     onProgress = () => {},
     signal,
@@ -1322,7 +1327,7 @@ export async function enrich(options = {}) {
       if (!previousIndex?.tokens || !previousIndex.devices) throw new Error("Не удалось построить пакетный индекс предыдущего Final");
       let changed = false;
       for (let index = 0; index < rows.length; index += 1) {
-        if (applyPreviousFinal(rows[index], previousIndex, diagnostics, fieldSettings, null, currentSmartroomOnly)) changed = true;
+        if (applyPreviousFinal(rows[index], previousIndex, diagnostics, fieldSettings, null, currentSmartroomOnly, restrictInferredAddresses)) changed = true;
       }
       previousIndex.tokens.clear();
       assertBrowserHeapReserve();
@@ -1343,7 +1348,7 @@ export async function enrich(options = {}) {
     await forEachDevicePage(devices, (rows) => {
       let changed = false;
       for (const device of rows) {
-        if (applyPreviousFinal(device, previousIndex, diagnostics, fieldSettings, previousUseCounts, currentSmartroomOnly)) changed = true;
+        if (applyPreviousFinal(device, previousIndex, diagnostics, fieldSettings, previousUseCounts, currentSmartroomOnly, restrictInferredAddresses)) changed = true;
       }
       return { changed };
     }, { signal, writeBack: (_rows, result) => result?.changed === true });

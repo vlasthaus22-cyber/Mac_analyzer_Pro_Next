@@ -71,6 +71,7 @@ export async function runBatchQueue(pairs = [], executePair, options = {}) {
       pair.errorMessage = await notify("error", onError, pair, index, error, pair, index)
         || (error instanceof Error ? error.message : String(error));
       errors.push({ pairIndex: index + 1, pair, error, message: pair.errorMessage });
+      await notify("queue-state", onQueueState, pair, index, pair, index);
       if (error?.name === "AbortError") cancelled = true;
       if (batchFailureAction(failurePolicy, error) === "stop") {
         if (error?.name !== "AbortError") {
@@ -386,10 +387,9 @@ export function batchPairProblems(pair) {
 }
 
 export function batchQueueProblems(pairs = []) {
-  const enabled = pairs.filter((pair) => pair.enabled !== false);
-  if (!enabled.length) return ["Включите хотя бы один цикл массового объединения"];
-  return enabled.flatMap((pair) => {
-    const index = pairs.indexOf(pair);
+  if (!pairs.some((pair) => pair.enabled !== false)) return ["Включите хотя бы один цикл массового объединения"];
+  return pairs.flatMap((pair, index) => {
+    if (pair.enabled === false) return [];
     const problems = batchPairProblems(pair).map((problem) => `Пара №${index + 1}: ${problem}`);
     if (!pair.reviewed) problems.push(`Пара №${index + 1}: подтвердите проверку файлов и mapping`);
     return problems;
@@ -399,8 +399,8 @@ export function batchQueueProblems(pairs = []) {
 export function batchStartPlan(pairs = [], selected = {}) {
   const enabled = pairs.filter((pair) => pair.enabled !== false);
   const problems = enabled.length ? [] : ["Включите хотя бы один цикл массового объединения"];
-  for (const pair of enabled) {
-    const index = pairs.indexOf(pair);
+  for (const [index, pair] of pairs.entries()) {
+    if (pair.enabled === false) continue;
     problems.push(...batchPairProblems(pair).map((problem) => `Пара №${index + 1}: ${problem}`));
   }
   const missingSources = {};

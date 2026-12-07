@@ -26,7 +26,7 @@ import { FINAL_SNAPSHOT_TYPE } from "./core/snapshot-kind.js";
 import { createMacTimelineAccumulator, createMacTimelineStandaloneHistoryEvent, macTimelineHistoryLookupKey, compactMacTimelineDevice, deviceContainsNormalizedMac, compareFinalAbsencePage, compareFinalAdditionPage, compareFinalDevicePage, compareFinalIdentityDiagnosticPage, compareFinalModifiedDevicePage, compareFinalModificationDeviceGroupPage, compareFinalModificationEventPage, compareFinalUnchangedPage, createFinalComparisonSummary, createInventoryObservationComparator, reconcileAndCompareInventoryObservation, CURRENT_STATUS_MASK, legacyObservationTimelineEvent } from "./core/comparison.js";
 import { readDatabaseStatusCache, writeDatabaseStatusCache } from "./core/database-status-cache.js";
 import { estimateSha256WorkingSetBytes, sha256File } from "./core/incremental-sha256.js";
-import { buildSourceKey } from "./core/source-key.js";
+import { buildSourceKey, sourceKeyAddressReset } from "./core/source-key.js";
 import { runCoalescedTask } from "./core/coalesced-task.js";
 import { AUTO_SAVE_INTERVAL_MS, autoSaveXlsxFilename, isAutoSaveDue } from "./core/auto-save.js";
 import { createCustomSourceFieldMapping, normalizeSourceMappingPreferences, rememberSourceMapping, restoreSourceMapping, upsertSourceMappingPreference } from "./core/source-mapping-preferences.js";
@@ -103,8 +103,8 @@ import { activateLazyTab, initializeLazyTabs, queryAllLazyTabs, queryLazyTab } f
 import { initializeVirtualTables, refreshVirtualTable } from "./ui/virtual-table.js";
 import { installTableSorter } from "./ui/table-sorter.js";
 import { selectContextTableRow } from "./ui/table-context-selection.js";
-import { Database, database, databaseNameFromSearch } from "./data/database.js";
-import { getDirectoryArchiveFile, MAX_PORTABLE_ARCHIVE_BYTES, pickDataDirectory, queryDirectoryPermission, reauthorizeDirectoryHandle, requestDirectoryPermission, writeDirectoryArchive, writeDirectoryFile } from "./data/data-directory.js";
+import { Database, database as workspaceDatabase, databaseNameFromSearch } from "./data/database.js";
+import { directoryArchiveStamp, getDirectoryArchiveFile, MAX_PORTABLE_ARCHIVE_BYTES, pickDataDirectory, queryDirectoryPermission, reauthorizeDirectoryHandle, requestDirectoryPermission, writeDirectoryArchive, writeDirectoryFile } from "./data/data-directory.js";
 import { consumeStoredTableRows, assignSourceMapping, effectiveMergeMapping, detectMappingReport, FIELD_LABELS, SMARTROOM_DEFAULT_FIELDS, fileObservationDate, inspectPortableArchiveHeader, listXlsxSheets, mappingRecommendationsWithoutReservedColumns, readPortableArchiveEvents, readTable, readTablePreview, readTableRowBatches, setFileObservationDateOverride, smartroomLocationIdColumn, supportsBoundedTableRows } from "./data/importer.js";
 import {
   comparisonContent,
@@ -158,6 +158,9 @@ import {
 
 const $ = (selector) => document.querySelector(selector) || queryLazyTab(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector), ...queryAllLazyTabs(selector)];
+let database = workspaceDatabase;
+const SHARED_FOLDER_POLL_MS = 60_000;
+const SHARED_FOLDER_CACHE_PREFIX = "mac-analyzer-pro-next-shared-";
 async function loadHistoricalRoomIndexFromDatabase(database, ids, { signal } = {}) {
   const index = new Map();
   for await (const page of database.smartroomRoomMappingPagesForIds(ids, { signal })) buildSmartroomRoomIndex(page, index);
@@ -330,6 +333,9 @@ const state = {
   analyticsRoomCoverageListRequest: 0,
   analyticsRequests: createRequestGate(),
   dataDirectoryHandle: null,
+  dataDirectoryMode: "publisher",
+  sharedFolderTimer: 0,
+  sharedFolderPulling: false,
   dataDirectoryController: null,
   dataDirectoryPermission: "unavailable",
   dataDirectoryArchiveWritable: false,
@@ -1348,7 +1354,7 @@ function handleAppPageHide(event) {
   const cleaned = cleanupPageHide(event, {
     abortActive: cancelActiveProcess,
     invalidatePending: invalidateAnalyticsRequests,
-    intervalTimers: [state.autoSaveTimer, state.analyticsAutoRefreshTimer, state.engineeringSessionTimer, state.workspaceAutosaveTimer],
+    intervalTimers: [state.autoSaveTimer, state.analyticsAutoRefreshTimer, state.engineeringSessionTimer, state.workspaceAutosaveTimer, state.sharedFolderTimer],
     stopSchedulers: [
       () => stopScheduledBatch("Планировщик остановлен при закрытии приложения."),
       () => {
@@ -1361,6 +1367,7 @@ function handleAppPageHide(event) {
   state.autoSaveTimer = 0;
   state.analyticsAutoRefreshTimer = 0;
   state.engineeringSessionTimer = 0;
+  state.sharedFolderTimer = 0;
 }
 
 function handleAppPageShow(event) {
@@ -1419,10 +1426,78 @@ async function refreshDataDirectoryControls() {
   pickerButton.hidden = controls.picker.hidden;
   pickerButton.disabled = controls.picker.disabled;
   pickerButton.textContent = controls.picker.text;
+  const reader = state.dataDirectoryMode === "reader" && state.dataDirectoryHandle;
+  $("#chooseSharedDataDirectoryButton").hidden = !supported;
+  $("#refreshSharedDataDirectoryButton").hidden = !reader || state.dataDirectoryPermission !== "granted";
   $("#disconnectDataDirectoryButton").hidden = !state.dataDirectoryHandle;
   permissionButton.hidden = controls.reauthorize.hidden;
   permissionButton.textContent = controls.reauthorize.text;
-  status.textContent = controls.status;
+  status.textContent = reader && state.dataDirectoryPermission === "granted"
+    ? state.dataDirectoryIssue || `Общая папка «${state.dataDirectoryHandle.name || "папка данных"}» · чтение, проверка раз в минуту.`
+    : controls.status;
+}
+
+function useDatabase(next) {
+  if (next === database) return;
+  if (database !== workspaceDatabase) database.connection?.close();
+  database = next;
+  state.uploadHistory.selectedIds.clear();
+  state.uploadHistory.results = null;
+  state.uploadHistory.page = 1;
+  state.analyticsArchiveFileIds = [];
+  invalidateAnalyticsRequests();
+  state.temporalRevision += 1;
+  state.historyLog.requestId += 1;
+}
+
+async function loadSharedFolderCopy(file, stamp, connectionId, signal) {
+  const previous = await workspaceDatabase.sharedFolderCache();
+  signal.throwIfAborted();
+  if (previous?.stamp === stamp && previous.connectionId === connectionId && previous.name?.startsWith(SHARED_FOLDER_CACHE_PREFIX)) {
+    const changed = database.name !== previous.name;
+    if (changed) useDatabase(new Database(previous.name));
+    return changed;
+  }
+  const cache = new Database(`${SHARED_FOLDER_CACHE_PREFIX}${crypto.randomUUID()}`);
+  try {
+    await importPortableArchiveFile(file, { targetDatabase: cache, preserveActiveSnapshot: true, reportProgress: false, signal });
+    signal.throwIfAborted();
+    if (!await workspaceDatabase.setSharedFolderCache({ name: cache.name, stamp }, connectionId)) {
+      throw new DOMException("Папка отключена во время обновления", "AbortError");
+    }
+  } catch (error) {
+    cache.connection?.close();
+    void deleteIndexedDatabase(cache.name).catch(() => {});
+    throw error;
+  }
+  if (signal.aborted) return false;
+  useDatabase(cache);
+  if (previous?.name?.startsWith(SHARED_FOLDER_CACHE_PREFIX)) {
+    void deleteIndexedDatabase(previous.name).catch(() => {});
+  }
+  return true;
+}
+
+async function refreshSharedDataDirectory({ manual = false } = {}) {
+  if (state.dataDirectoryMode !== "reader" || !state.dataDirectoryHandle || state.sharedFolderPulling
+    || batchLaunchPending || state.historyDeletionPending || !$("#progressPanel").hidden
+    || (!manual && document.visibilityState !== "visible")) return;
+  state.sharedFolderPulling = true;
+  const button = $("#refreshSharedDataDirectoryButton");
+  button.disabled = true;
+  if (manual) $("#dataDirectoryStatus").textContent = "Проверка общей папки…";
+  try {
+    if (await restoreDataDirectoryArchive({ skipUnchanged: true })) {
+      await refreshDatabaseState({ synchronizeArchive: false, verifyFinalIntegrity: "keys", startup: true });
+      await renderIpMappings();
+      if ($(".nav-button.active")?.dataset.view === "data") renderSnapshotList();
+      if ($(".nav-button.active")?.dataset.view === "history") await loadHistoryLog();
+    }
+    await refreshDataDirectoryControls();
+  } finally {
+    button.disabled = false;
+    state.sharedFolderPulling = false;
+  }
 }
 
 async function restoreDataDirectoryArchive({ skipUnchanged = false } = {}) {
@@ -1432,29 +1507,50 @@ async function restoreDataDirectoryArchive({ skipUnchanged = false } = {}) {
   state.dataDirectoryController = controller;
   state.dataDirectoryArchiveWritable = false;
   state.dataDirectoryWriteFailed = false;
-  const handle = await database.dataDirectoryHandle();
+  const { handle, mode, connectionId } = await workspaceDatabase.dataDirectoryConfiguration();
   if (signal.aborted) return false;
   state.dataDirectoryHandle = handle;
+  state.dataDirectoryMode = mode;
   if (!state.dataDirectoryHandle) {
     state.dataDirectoryPermission = "unavailable";
     await refreshDataDirectoryControls();
     return false;
   }
-  const permission = await queryDirectoryPermission(handle);
+  const reader = mode === "reader";
+  let openedCachedCopy = false;
+  if (reader && database === workspaceDatabase) {
+    const cached = await workspaceDatabase.sharedFolderCache();
+    if (signal.aborted) return false;
+    if (cached?.connectionId === connectionId && cached.name?.startsWith(SHARED_FOLDER_CACHE_PREFIX)) {
+      useDatabase(new Database(cached.name));
+      openedCachedCopy = true;
+    }
+  }
+  const permission = await queryDirectoryPermission(handle, reader ? "read" : "readwrite");
   if (signal.aborted) return false;
   state.dataDirectoryPermission = permission;
   await refreshDataDirectoryControls();
-  if (state.dataDirectoryPermission !== "granted") return false;
+  if (state.dataDirectoryPermission !== "granted") return openedCachedCopy;
   try {
     const file = await getDirectoryArchiveFile(handle);
     signal.throwIfAborted();
     if (!file) {
-      state.dataDirectoryArchiveWritable = true;
-      state.dataDirectoryIssue = "Архив в выбранной папке отсутствует; будет создан после сверки с IndexedDB.";
-      return false;
+      state.dataDirectoryArchiveWritable = !reader;
+      state.dataDirectoryIssue = reader ? "В общей папке пока нет опубликованной базы."
+        : "Архив в выбранной папке отсутствует; будет создан после сверки с IndexedDB.";
+      if (!reader) await workspaceDatabase.setSetting("dataDirectoryArchiveStamp", "");
+      return openedCachedCopy;
     }
-    const stamp = JSON.stringify([handle.name, file.name, file.size, file.lastModified]);
-    const previousStamp = await database.getSetting("dataDirectoryArchiveStamp", "");
+    const stamp = directoryArchiveStamp(handle, file);
+    if (reader) {
+      const readCopy = () => loadSharedFolderCopy(file, stamp, connectionId, signal);
+      const changed = globalThis.navigator?.locks
+        ? await globalThis.navigator.locks.request(`mac-analyzer-shared-folder:${workspaceDatabase.name}`, { signal }, readCopy)
+        : await readCopy();
+      state.dataDirectoryIssue = "";
+      return changed || openedCachedCopy;
+    }
+    const previousStamp = await workspaceDatabase.getSetting("dataDirectoryArchiveStamp", "");
     signal.throwIfAborted();
     if (skipUnchanged && previousStamp === stamp) {
       state.dataDirectoryArchiveWritable = true;
@@ -1463,7 +1559,7 @@ async function restoreDataDirectoryArchive({ skipUnchanged = false } = {}) {
     }
     await importPortableArchiveFile(file, { preserveActiveSnapshot: true, reportProgress: !skipUnchanged, signal });
     signal.throwIfAborted();
-    await database.setSetting("dataDirectoryArchiveStamp", stamp);
+    await workspaceDatabase.setSetting("dataDirectoryArchiveStamp", stamp);
     signal.throwIfAborted();
     state.dataDirectoryArchiveWritable = true;
     state.dataDirectoryIssue = "";
@@ -1472,9 +1568,9 @@ async function restoreDataDirectoryArchive({ skipUnchanged = false } = {}) {
     return true;
   } catch (error) {
     if (signal.aborted) return false;
-    state.dataDirectoryIssue = `Автовосстановление не выполнено; файл не перезаписан: ${error.message}`;
+    state.dataDirectoryIssue = `Не удалось загрузить базу из папки. ${error.message}`;
     $("#dataDirectoryStatus").textContent = state.dataDirectoryIssue;
-    return false;
+    return openedCachedCopy;
   }
 }
 
@@ -1518,7 +1614,8 @@ async function synchronizeDataDirectoryArchiveOnce() {
       await refreshDataDirectoryControls();
       return;
     }
-    await writeDirectoryArchive(handle, portableDatabaseArchiveStream(), { signal });
+    const expectedStamp = await workspaceDatabase.getSetting("dataDirectoryArchiveStamp", "");
+    await writeDirectoryArchive(handle, portableDatabaseArchiveStream(), { signal, expectedStamp });
     if (handle !== state.dataDirectoryHandle) {
       state.dataDirectorySyncRequested = true;
       return;
@@ -1526,7 +1623,7 @@ async function synchronizeDataDirectoryArchiveOnce() {
     state.dataDirectoryWriteFailed = false;
     const writtenFile = await getDirectoryArchiveFile(handle);
     signal?.throwIfAborted();
-    if (writtenFile) await database.setSetting("dataDirectoryArchiveStamp", JSON.stringify([handle.name, writtenFile.name, writtenFile.size, writtenFile.lastModified]));
+    if (writtenFile) await workspaceDatabase.setSetting("dataDirectoryArchiveStamp", directoryArchiveStamp(handle, writtenFile));
     state.dataDirectoryIssue = "";
     $("#dataDirectoryStatus").textContent = `Portable archive синхронизирован · ${new Date().toLocaleString("ru-RU")}.`;
   } catch (error) {
@@ -1557,6 +1654,10 @@ async function autoSaveActiveFinal() {
   const status = $("#autoSaveStatus");
   const handle = state.dataDirectoryHandle;
   const signal = state.dataDirectoryController?.signal;
+  if (state.dataDirectoryMode === "reader") {
+    status.textContent = "Общая папка открыта для чтения.";
+    return;
+  }
   if (!state.activeSnapshot || !(state.activeSnapshot.deviceCount > 0)) {
     status.textContent = "Автосохранение снимок объединения ожидает успешный снимок с устройствами.";
     return;
@@ -1622,30 +1723,33 @@ function requestFinalAutoSaveIfDue(now = Date.now()) {
   return true;
 }
 
-async function chooseDataDirectory() {
+async function chooseDataDirectory(mode = "publisher") {
   if (!supportsDataDirectoryAccess()) throw new Error("Выбор папки данных доступен в поддерживаемом Chrome или Edge в защищённом контексте");
-  const handle = await pickDataDirectory((options) => globalThis.showDirectoryPicker(options));
-  if (!handle) return;
+  const access = mode === "reader" ? "read" : "readwrite";
+  const handle = await pickDataDirectory((options) => globalThis.showDirectoryPicker(options), access);
+  if (!handle || state.sharedFolderPulling || state.historyDeletionPending) return;
   state.dataDirectoryController?.abort();
   const controller = new AbortController();
   state.dataDirectoryController = controller;
   state.dataDirectoryWriteFailed = false;
   state.dataDirectoryIssue = "";
-  await database.setDataDirectoryHandle(handle);
+  useDatabase(workspaceDatabase);
+  await workspaceDatabase.setDataDirectoryHandle(handle, { mode });
   if (controller.signal.aborted) return;
   state.dataDirectoryHandle = handle;
-  const permission = await queryDirectoryPermission(handle);
+  state.dataDirectoryMode = mode;
+  const permission = await queryDirectoryPermission(handle, access);
   if (controller.signal.aborted) return;
   state.dataDirectoryPermission = permission;
   await refreshDataDirectoryControls();
   if (state.dataDirectoryPermission !== "granted") {
-    const requested = await requestDirectoryPermission(handle);
+    const requested = await requestDirectoryPermission(handle, access);
     if (controller.signal.aborted) return;
     state.dataDirectoryPermission = requested;
   }
   if (state.dataDirectoryPermission === "granted") {
     await restoreDataDirectoryArchive();
-    await refreshDatabaseState();
+    await refreshDatabaseState({ synchronizeArchive: mode !== "reader", verifyFinalIntegrity: "keys" });
   } else {
     await refreshDataDirectoryControls();
   }
@@ -1658,7 +1762,12 @@ async function disconnectDataDirectory() {
   state.dataDirectoryArchiveWritable = false;
   state.dataDirectoryWriteFailed = false;
   state.dataDirectorySyncRequested = false;
-  await database.disconnectDataDirectory();
+  const usingSharedCopy = database !== workspaceDatabase;
+  useDatabase(workspaceDatabase);
+  state.dataDirectoryMode = "publisher";
+  const cached = await workspaceDatabase.disconnectDataDirectory();
+  if (cached?.name?.startsWith(SHARED_FOLDER_CACHE_PREFIX)) void deleteIndexedDatabase(cached.name).catch(() => {});
+  if (usingSharedCopy) await refreshDatabaseState({ synchronizeArchive: false, verifyFinalIntegrity: "keys" });
   await refreshDataDirectoryControls();
   $("#autoSaveStatus").textContent = "Папка отключена. Автосохранение в папку остановлено.";
 }
@@ -1668,6 +1777,7 @@ async function reauthorizeDataDirectory() {
   if (!state.dataDirectoryHandle) return chooseDataDirectory();
   const handle = state.dataDirectoryHandle;
   await reauthorizeDirectoryHandle(handle, {
+    mode: state.dataDirectoryMode === "reader" ? "read" : "readwrite",
     onPermission: (permission) => { if (state.dataDirectoryHandle === handle) state.dataDirectoryPermission = permission; },
     onDenied: () => refreshDataDirectoryControls(),
     onGranted: async () => {
@@ -3268,6 +3378,7 @@ async function enrichStandaloneDevices(devices, signal, { progressStart = 55, pr
     historyEnrichmentSettings: readOnly ? { ...historyEnrichmentSettings, priorityHistory: false } : historyEnrichmentSettings,
     enrichmentFieldSettings,
     comparisonSettings,
+    restrictInferredAddresses: Boolean(await database.getSetting("switchAddressResetAt", 0)),
     signal,
     onProgress: readOnly ? undefined : (value, stage) => progress(progressStart + value * (progressEnd - progressStart) / 100, stage, "Обогащение одного файла"),
   });
@@ -4628,6 +4739,18 @@ async function executeEnrichment({ tables, mappings, files, name, strategy, prog
     error.batchStage = "проверка исходных файлов";
     throw error;
   }
+  const addressReset = await database.getSetting("switchAddressResetAt", 0);
+  const sourceKey = buildSourceKey({ strategy, files, mappings, sourceDigests, mergeVersion: 3, addressReset });
+  if (!includeSwitchIpReport) {
+    const existing = await database.findSnapshotBySourceKey(sourceKey);
+    if (existing) {
+      state.controller?.signal.throwIfAborted();
+      if (!await database.hasSnapshotChunkKeys(existing)) throw new Error("Сохранённый снимок неполон. Проверьте историю снимков.");
+      const missing = Object.entries(files).filter(([role, file]) => file && !existing.originalFileRoles?.includes(role));
+      if (missing.length) await database.saveOriginalFiles(existing.id, missing.map(([role, file]) => ({ role, file })));
+      return { metadata: { ...existing, reused: true }, deviceCount: existing.deviceCount };
+    }
+  }
   const activeSnapshotId = await database.getSetting("activeSnapshotId", "");
   const vendorDetectorSettings = normalizeVendorDetectorSettings(await database.getSetting("vendorDetectorSettings", DEFAULT_VENDOR_DETECTOR_SETTINGS));
   const historyEnrichmentSettings = normalizeHistoryEnrichmentSettings(await database.getSetting(
@@ -4722,6 +4845,7 @@ async function executeEnrichment({ tables, mappings, files, name, strategy, prog
     historyEnrichmentSettings,
     enrichmentFieldSettings,
     comparisonSettings,
+    restrictInferredAddresses: addressReset > 0,
     deviceStore,
     signal: state.controller?.signal,
     onProgress: (value, stage) => progress(start + value / 100 * (end - start), stage, "Обогащение"),
@@ -4737,7 +4861,6 @@ async function executeEnrichment({ tables, mappings, files, name, strategy, prog
   let presentation = null;
   const historicalAddressSummary = includeSwitchIpReport ? createHistoricalAddressDeviceSummaryAccumulator() : null;
   const appliedSmartroomSummary = includeSwitchIpReport ? createAppliedSmartroomMappingSummaryAccumulator() : null;
-  const sourceKey = buildSourceKey({ strategy, files, mappings, sourceDigests, mergeVersion: 3 });
   progress(start + 0.96 * (end - start), "Атомарное сохранение снимок объединения", "Обогащение");
   const finalDeviceCount = Number(result.deviceCount ?? result.devices.length);
   let historyPlan = null;
@@ -4814,6 +4937,7 @@ async function executeEnrichment({ tables, mappings, files, name, strategy, prog
       historyPlanEventCount: historyPlan.eventCount,
       historyPlanBaselineId: activeSnapshotId,
       historyPlanBaselineSignature: historyPlan.snapshotSignature,
+      expectedAddressReset: addressReset,
       consumeDevices: true,
       sourceFiles: Object.entries(files).filter(([, file]) => file).map(([role, file]) => ({ role, name: file.name, size: file.size, lastModified: file.lastModified || 0, date: fileObservationDate(file, tables[role]?.workbookCreatedAt, tables[role]?.workbookModifiedAt) })),
       originalFiles: Object.entries(files).filter(([, file]) => file).map(([role, file]) => ({ role, file })),
@@ -9085,20 +9209,23 @@ function batchMappingEditor(entry) {
 function refreshBatchValidation() {
   document.querySelectorAll('#batchView input[type="file"], #previewBatchButton, #batchPairingMode, #batchPairTolerance, #batchFailurePolicy, #batchPreview input, #batchPreview select, #batchPreview button').forEach((control) => { control.disabled = batchLaunchPending; });
   document.querySelectorAll('#batchPreview .mapping-extra-fields select').forEach((control) => { control.disabled = batchLaunchPending || !control.closest('details').querySelector('[data-include-extra-fields]')?.checked; });
-  state.batch.pairs.forEach((pair, index) => {
-    const element = $(`[data-batch-problems="${index}"]`);
-    if (!element) return;
-    const problems = batchPairProblems(pair);
-    const failed = ["error", "cancelled"].includes(pair.status);
-    element.className = `batch-validation ${problems.length || failed ? "error" : "ok"}`;
-    element.textContent = problems.length ? problems.join("; ")
-        : ["completed", "reused"].includes(pair.status) ? pair.status === "reused" ? "Ранее сохранённый снимок объединения использован повторно" : "снимок объединения сохранён"
-        : pair.status === "error" ? pair.errorMessage
-          : pair.status === "cancelled" ? pair.errorMessage || "Обработка отменена"
-          : pair.status === "processing" ? "Обрабатывается"
-            : pair.queueMessage || (pair.status === "skipped" ? "Цикл отключён пользователем" : "Колонки готовы");
-  });
+  state.batch.pairs.forEach(renderBatchPairStatus);
   $("#runBatchButton").disabled = batchLaunchPending || batchSelectionPending > 0 || !state.batch.main.length;
+}
+
+function renderBatchPairStatus(pair, index) {
+  const element = $(`[data-batch-problems="${index}"]`);
+  if (!element) return;
+  const problems = pair.status === "ready" && !pair.queueMessage ? batchPairProblems(pair) : [];
+  const failed = ["error", "cancelled"].includes(pair.status);
+  element.className = `batch-validation ${problems.length || failed ? "error" : "ok"}`;
+  const labels = {
+    completed: "Снимок объединения сохранён",
+    reused: "Ранее сохранённый снимок объединения использован повторно",
+    processing: "Обрабатывается",
+    skipped: "Цикл отключён пользователем",
+  };
+  element.textContent = problems.join("; ") || pair.errorMessage || pair.queueMessage || labels[pair.status] || "Колонки готовы";
 }
 
 function renderBatchPreview() {
@@ -9271,16 +9398,23 @@ async function startSelectedBatch() {
     for (const pair of state.batch.pairs) if (pair.enabled !== false) pair.reviewed = true;
     renderBatchPreview();
   }
-  $("#batchStartStatus").textContent = `Выполняется очередь: ${plan.enabledCount} циклов…`;
-  const result = await runBatch();
-  $("#batchStartStatus").textContent = `Очередь завершена: успешно ${result.completed}, ошибок ${result.errors.length}${result.cancelled ? " · отменена" : ""}.`;
-  return result;
+  return runBatch();
 }
 
 async function runBatch(pairs = state.batch.pairs, strategy = $("input[name='strategy']:checked").value, failurePolicy = state.batch.failurePolicy) {
   const problems = batchQueueProblems(pairs);
   if (problems.length) throw new Error(problems[0]);
   state.controller = new AbortController();
+  const total = pairs.filter((pair) => pair.enabled !== false).length;
+  const counts = { completed: 0, reused: 0, error: 0, cancelled: 0 };
+  const queueStatus = $(pairs === state.batch.pairs ? "#batchStartStatus" : "#scheduledBatchStatus");
+  const renderPair = (pair, index) => { if (pairs === state.batch.pairs) renderBatchPairStatus(pair, index); };
+  const reportQueue = (stage) => {
+    const successful = counts.completed + counts.reused;
+    queueStatus.textContent = `${stage} · успешно ${successful} из ${total} (новых ${counts.completed}, повторно ${counts.reused}) · не объединено ${total - successful} (ошибок ${counts.error}, отменено ${counts.cancelled}) · отключено ${pairs.length - total}`;
+  };
+  reportQueue("Подготовка очереди");
+  let runningNumber = 0;
   const result = await runBatchQueue(pairs, async (pair, index) => {
     const entries = { main: pair.main, smartroom: pair.smartroom, ddio: pair.ddio };
     const files = {};
@@ -9323,23 +9457,31 @@ async function runBatch(pairs = state.batch.pairs, strategy = $("input[name='str
     }
   }, {
     failurePolicy,
-    onStart: (_pair, index) => {
+    onStart: (pair, index) => {
+      runningNumber += 1;
+      reportQueue(`Цикл ${runningNumber} из ${total}`);
       progress(index / pairs.length * 100, `Пара ${index + 1}/${pairs.length}: подготовка`, "Массовое объединение данных");
-      refreshBatchValidation();
+      renderPair(pair, index);
     },
-    onComplete: () => refreshBatchValidation(),
-    onQueueState: () => refreshBatchValidation(),
+    onComplete: (pair, index) => {
+      counts[pair.status] += 1;
+      renderPair(pair, index);
+      reportQueue(`Обработан цикл ${runningNumber} из ${total}`);
+    },
+    onQueueState: renderPair,
     onError: (error, pair, index) => {
       const stage = error?.batchStage || "обработка пары";
       const message = error instanceof Error ? error.message : String(error);
-      refreshBatchValidation();
+      counts[pair.status] += 1;
+      reportQueue(`Обработан цикл ${runningNumber} из ${total}`);
       return `Пара №${index + 1}, Main «${batchEntryDisplayName(pair.main)}», этап «${stage}»: ${message}`;
     },
   });
   state.analytics = null;
-  await refreshDatabaseState();
+  if (counts.completed) await refreshDatabaseState({ verifyFinalIntegrity: "keys" });
   const stoppedMessage = result.stopped ? ` · остановлена после ошибки пары №${result.failedPairIndex}` : "";
   const cancelMessage = result.cancelled ? " · обработка отменена" : "";
+  reportQueue(`Очередь завершена${stoppedMessage}${cancelMessage}`);
   finishProgress(`Очередь завершена: ${result.completed} снимок объединения сохранено${result.errors.length ? ` · ошибок: ${result.errors.length}` : ""}${stoppedMessage}${cancelMessage}`);
   const queueErrors = result.errors.map(({ message }) => message);
   if (result.observerErrors.length) {
@@ -9655,7 +9797,11 @@ async function deleteSelectedOptionalHostSnapshots(button) {
   button.disabled = true;
   const status = $("#optionalHostSnapshotsStatus");
   try {
-    const result = await deleteOptionalHostSnapshots(selected.map(({ id }) => id));
+    const result = await deleteOptionalHostSnapshots(selected.map(({ id }) => id), {
+      onProgress: ({ deleted, failed, total }) => {
+        status.textContent = `Удаление из SQLite · обработано ${deleted + failed} из ${total} · удалено ${deleted} · ошибок ${failed}`;
+      },
+    });
     result.deletedIds.forEach((id) => optionalHostSnapshotPage.selected.delete(id));
     await renderOptionalHostSnapshots();
     const failedNames = result.failures.map(({ snapshotId, message }) => {
@@ -9676,11 +9822,12 @@ async function deleteOptionalHostSnapshotFromUi(button) {
   if (!snapshotId || !globalThis.confirm(`Удалить копию снимок объединения «${name}» и связанную с ней History из SQLite optional host? Inventory, другие снимок объединения и данные IndexedDB сохранятся.`)) return;
   button.disabled = true;
   const status = $("#optionalHostSnapshotsStatus");
+  status.textContent = `Удаление копии «${name}» из SQLite…`;
   try {
     const result = await deleteOptionalHostSnapshot(snapshotId);
     optionalHostSnapshotPage.selected.delete(snapshotId);
-    status.textContent = `Удалена копия «${name}» и ${result.deletedHistoryCount.toLocaleString("ru-RU")} связанных событий History. Inventory и остальные снимок объединения сохранены.`;
     await renderOptionalHostSnapshots();
+    status.textContent = `Удалена копия «${name}» и ${result.deletedHistoryCount.toLocaleString("ru-RU")} связанных событий History. Inventory и остальные снимки сохранены.`;
   } catch (error) {
     status.textContent = error.message || String(error);
     throw error;
@@ -10308,48 +10455,62 @@ function renderSnapshotList() {
     : '<p class="empty">По выбранным условиям успешных загрузок нет.</p>';
   const scope = current.results === null ? "загрузок" : "совпавших снимок объединения";
   $("#snapshotHistoryStatus").textContent = `${result.total.toLocaleString("ru-RU")} ${scope} · страница ${result.page} из ${result.pageCount}`;
-  $("#deleteSelectedFinalsButton").disabled = !current.selectedIds.size;
+  $("#deleteSelectedFinalsButton").disabled = state.historyDeletionPending || !current.selectedIds.size;
   $("#deleteSelectedFinalsButton").textContent = `Удалить отмеченные снимок объединения (${current.selectedIds.size})`;
-  $("#clearFinalHistoryButton").disabled = state.snapshotMetadata.length === 0;
+  $("#clearFinalHistoryButton").disabled = state.historyDeletionPending || state.snapshotMetadata.length === 0;
   $("#snapshotHistoryPreviousButton").disabled = !result.hasPrevious;
   $("#snapshotHistoryNextButton").disabled = !result.hasNext;
 }
 
-async function rememberMainMacsBeforeDeletion(selected = null) {
-  for (const snapshot of state.snapshotMetadata) {
-    if (selected && !selected.has(snapshot.id)) continue;
-    try { await database.indexMainMacSnapshot(snapshot); }
-    catch (error) { if (error?.code !== "SNAPSHOT_INTEGRITY") throw error; }
+async function deleteFinalHistory(all = false) {
+  const selected = state.uploadHistory.selectedIds;
+  const targets = state.snapshotMetadata.filter((snapshot) => all || selected.has(snapshot.id));
+  if (state.historyDeletionPending || !targets.length) return;
+  const total = targets.length.toLocaleString("ru-RU");
+  if (!globalThis.confirm(`Удалить снимки объединения (${total}), их историю, исходные файлы и аналитические индексы? Inventory, правила и настройки сохранятся.`)) return;
+  const status = $("#snapshotDeletionStatus");
+  state.historyDeletionPending = true;
+  $("#deleteSelectedFinalsButton").disabled = $("#clearFinalHistoryButton").disabled = true;
+  let committed = false;
+  try {
+    for (let offset = 0; offset < targets.length; offset += 100) {
+      status.textContent = `Проверка накопленных MAC перед удалением · ${offset} из ${total}…`;
+      const page = targets.slice(offset, offset + 100);
+      const counts = await database.mainMacLedgerProgress(page);
+      for (const [index, snapshot] of page.entries()) {
+        if (counts[index] != null) continue;
+        status.textContent = `Сохранение накопленных MAC · снимок ${offset + index + 1} из ${total}…`;
+        try { await database.indexMainMacSnapshot(snapshot); }
+        catch (error) { if (error?.code !== "SNAPSHOT_INTEGRITY") throw error; }
+      }
+    }
+    const onProgress = ({ phase, deleted }) => {
+      status.textContent = phase === "committing"
+        ? `Ожидание записи изменений в базу · ${deleted} снимков…`
+        : `Удаление истории · ${deleted} из ${total} снимков поставлено на удаление…`;
+    };
+    const options = { onProgress };
+    const result = all ? await database.deleteFinalSnapshots(options)
+      : await database.deleteSnapshots(targets.map(({ id }) => id), options);
+    committed = true;
+    const confirmation = `${all ? "История снимков объединения очищена" : "Отмеченные снимки удалены"} · удалено ${result.deleted.toLocaleString("ru-RU")}. Inventory, правила и настройки сохранены.`;
+    status.textContent = confirmation;
+    selected.clear();
+    state.uploadHistory.results = null;
+    state.uploadHistory.page = 1;
+    await refreshDatabaseState({ synchronizeArchive: false, verifyFinalIntegrity: "keys" });
+    if (state.dataDirectoryArchiveWritable) {
+      status.textContent = `${confirmation} Обновление архива в папке…`;
+      await synchronizeDataDirectoryArchive();
+      status.textContent = state.dataDirectoryWriteFailed ? `${confirmation} Обновление архива не выполнено.` : confirmation;
+    }
+  } catch (error) {
+    status.textContent = committed ? "Снимки удалены. Не удалось завершить обновление экрана." : "Удаление истории не завершено.";
+    throw error;
+  } finally {
+    state.historyDeletionPending = false;
+    renderSnapshotList();
   }
-}
-
-async function deleteSelectedFinals() {
-  const ids = [...state.uploadHistory.selectedIds];
-  if (!ids.length) return;
-  if (!globalThis.confirm(`Удалить ${ids.length} отмеченных снимок объединения вместе с их историей, оригиналами файлов и аналитическими данными? Накопительный Inventory сохранится.`)) return;
-  await rememberMainMacsBeforeDeletion(new Set(ids));
-  const result = await database.deleteSnapshots(ids);
-  state.uploadHistory.selectedIds.clear();
-  state.uploadHistory.results = null;
-  state.uploadHistory.page = 1;
-  await refreshDatabaseState();
-  await synchronizeDataDirectoryArchive();
-  renderSnapshotList();
-  $("#snapshotHistoryStatus").textContent = `Удалено снимок объединения: ${result.deleted}. Inventory сохранён.`;
-}
-
-async function clearFinalHistory() {
-  if (!state.snapshotMetadata.length) return;
-  if (!globalThis.confirm(`Удалить все ${state.snapshotMetadata.length} снимок объединения, их историю, исходные файлы и аналитические индексы? Inventory, пользовательские правила и настройки останутся.`)) return;
-  await rememberMainMacsBeforeDeletion();
-  const result = await database.deleteFinalSnapshots();
-  state.uploadHistory.selectedIds.clear();
-  state.uploadHistory.results = null;
-  state.uploadHistory.page = 1;
-  await refreshDatabaseState();
-  await synchronizeDataDirectoryArchive();
-  renderSnapshotList();
-  $("#snapshotHistoryStatus").textContent = `История снимков объединения очищена · удалено ${result.deleted.toLocaleString("ru-RU")}. Inventory, правила и настройки сохранены.`;
 }
 
 async function searchUploadHistory(values = state.uploadHistory) {
@@ -10541,9 +10702,19 @@ async function deleteImportedHistoryLoad(id) {
 async function deleteImportedHistoryLoads() {
   const count = Number(state.vendorModelHistory.data?.statistics?.importedLoads || 0);
   if (!count || !globalThis.confirm(`Удалить все ${count.toLocaleString("ru-RU")} импортированные записи истории загрузок? снимок объединения, Inventory и события History не затрагиваются.`)) return;
-  const deleted = await database.deleteLegacyObservationsByFilters({ kind: "history_loads" });
-  await rebuildVendorModelHistory();
-  $("#vendorModelHistoryStatus").textContent += ` · удалено загрузок: ${deleted.toLocaleString("ru-RU")}`;
+  const status = $("#vendorModelHistoryStatus");
+  const button = $("#deleteImportedHistoryLoadsButton");
+  button.disabled = true;
+  status.textContent = `Удаление импортированной истории · ${count.toLocaleString("ru-RU")} записей…`;
+  try {
+    const deleted = await database.deleteLegacyObservationsByFilters({ kind: "history_loads" });
+    await rebuildVendorModelHistory();
+    status.textContent += ` · удалено загрузок: ${deleted.toLocaleString("ru-RU")}`;
+  } catch (error) {
+    status.textContent = "Не удалось очистить импортированную историю.";
+    button.disabled = false;
+    throw error;
+  }
 }
 
 async function rebuildVendorModelHistory() {
@@ -11209,9 +11380,16 @@ function bindEvents() {
   }
   document.addEventListener("visibilitychange", () => {
     expireEngineeringSessionIfNeeded();
-    if (document.visibilityState === "visible") requestFinalAutoSaveIfDue();
+    if (document.visibilityState === "visible") {
+      requestFinalAutoSaveIfDue();
+      refreshSharedDataDirectory().catch(showError);
+    }
   });
-  globalThis.addEventListener("focus", expireEngineeringSessionIfNeeded);
+  globalThis.addEventListener("focus", () => {
+    expireEngineeringSessionIfNeeded();
+    refreshSharedDataDirectory().catch(showError);
+  });
+  state.sharedFolderTimer = globalThis.setInterval(() => refreshSharedDataDirectory().catch(showError), SHARED_FOLDER_POLL_MS);
   document.addEventListener("keydown", handleGlobalShortcut);
   document.addEventListener("contextmenu", (event) => {
     const row = event.target.closest("[data-device-context-row]");
@@ -11301,6 +11479,8 @@ function bindEvents() {
   $("#refreshLegacyDailyStatisticsButton").addEventListener("click", () => renderImportedDailyStatistics().catch(showError));
   $("#refreshApplicationLogButton").addEventListener("click", () => renderApplicationLog().catch(showError));
   $("#chooseDataDirectoryButton").addEventListener("click", () => chooseDataDirectory().catch(showError));
+  $("#chooseSharedDataDirectoryButton").addEventListener("click", () => chooseDataDirectory("reader").catch(showError));
+  $("#refreshSharedDataDirectoryButton").addEventListener("click", () => refreshSharedDataDirectory({ manual: true }).catch(showError));
   $("#disconnectDataDirectoryButton").addEventListener("click", () => disconnectDataDirectory().catch(showError));
   $("#dataDirectoryButton").addEventListener("click", () => reauthorizeDataDirectory().catch(showError));
   const inventoryColumnDialog = $("#inventoryColumnManagerDialog");
@@ -11874,8 +12054,8 @@ $("#dashboardComparisonMode").addEventListener("change", syncDashboardComparison
     else state.uploadHistory.selectedIds.delete(checkbox.dataset.selectFinal);
     renderSnapshotList();
   });
-  $("#deleteSelectedFinalsButton").addEventListener("click", () => deleteSelectedFinals().catch(showError));
-  $("#clearFinalHistoryButton").addEventListener("click", () => clearFinalHistory().catch(showError));
+  $("#deleteSelectedFinalsButton").addEventListener("click", () => deleteFinalHistory().catch(showError));
+  $("#clearFinalHistoryButton").addEventListener("click", () => deleteFinalHistory(true).catch(showError));
   $("#rebuildVendorModelHistoryButton").addEventListener("click", () => rebuildVendorModelHistory());
   $("#deleteImportedHistoryLoadsButton").addEventListener("click", () => deleteImportedHistoryLoads().catch(showError));
   $("#learnVendorModelButton").addEventListener("click", () => learnVendorModelRules());
@@ -12294,14 +12474,37 @@ $("#dashboardComparisonMode").addEventListener("change", syncDashboardComparison
     await renderIpMappings();
   })().catch(showError));
   $("#detectIpMappingsButton").addEventListener("click", () => (async () => {
+    const addressReset = await database.getSetting("switchAddressResetAt", 0);
+    if (addressReset && sourceKeyAddressReset(state.activeSnapshot?.sourceKey) !== addressReset) {
+      $("#ipMappingStatus").textContent = "После сброса объедините исходные файлы заново, чтобы автоопределить адреса по свежим данным.";
+      return;
+    }
     const current = await database.ipAddressMappings();
     const detector = createIpMappingDetector(current);
     if (state.activeSnapshot?.id) await database.forEachSnapshotChunk(state.activeSnapshot.id, (chunk) => detector.accept(chunk));
     const detected = detector.finish();
-    const saved = await database.mergeIpAddressMappings(detected, { overwriteExisting: false });
+    const saved = await database.mergeIpAddressMappings(detected, { overwriteExisting: false, expectedAddressReset: addressReset });
     await synchronizeDataDirectoryArchive();
     $("#ipMappingStatus").textContent = `Добавлено однозначных правил: ${detected.length}; всего: ${saved.length}. Неоднозначные IP оставлены без правила.`;
     await renderIpMappings();
+  })().catch(showError));
+  $("#clearIpMappingsButton").addEventListener("click", () => (async () => {
+    const button = $("#clearIpMappingsButton");
+    if (button.disabled || !globalThis.confirm("Удалить все правила IP коммутатора → физический адрес и накопленные наблюдения для автоопределения? Сохранённые снимки и Inventory останутся доступны.")) return;
+    const status = $("#ipMappingStatus");
+    button.disabled = true;
+    status.textContent = "Очищаются правила и наблюдения…";
+    try {
+      await database.clearSwitchAddressMappings();
+      state.analytics = null;
+      state.ipMappingImport = null;
+      $("#ipMappingImportPanel").hidden = true;
+      await renderIpMappings();
+      status.textContent = "Правила и наблюдения удалены. Новые адреса будут определяться при следующем объединении.";
+      await synchronizeDataDirectoryArchive();
+    } finally {
+      button.disabled = false;
+    }
   })().catch(showError));
   $("#applyIpMappingsButton").addEventListener("click", () => (async () => {
     const result = await database.applyIpAddressMappingsToActiveSnapshot();

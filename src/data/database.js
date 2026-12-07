@@ -3,7 +3,7 @@ import { createDashboardDeviceMatcher, normalizeDashboardFilters } from "../core
 import { normalizeMacPrefix } from "../core/model-knowledge.js";
 import { historyConfidenceFromOccurrences } from "../core/history-confidence.js";
 import { exactMacSearchQuery, matchesDeviceSearch } from "../core/search.js";
-import { applyIpMapping, createIpMappingAccumulator, CURRENT_SWITCH_ADDRESS_SOURCE, normalizeIpEnrichmentSettings, normalizeIpMappings } from "../core/ip-mapping.js";
+import { applyIpMapping, createIpMappingAccumulator, isObservedSwitchAddress, normalizeIpEnrichmentSettings, normalizeIpMappings } from "../core/ip-mapping.js";
 import { isCriticalHistoryChange, normalizeChangeType } from "../core/change-categories.js";
 import { MAX_PORTABLE_ARCHIVE_BYTES } from "./data-directory.js";
 import { createBase64FileView } from "./base64-file.js";
@@ -1801,7 +1801,7 @@ export class Database {
     return new Map(entries);
   }
 
-  async deleteSnapshots(ids = [], { finalOnly = false } = {}) {
+  async deleteSnapshots(ids = [], { finalOnly = false, onProgress = () => {} } = {}) {
     const selectedIds = new Set((Array.isArray(ids) ? ids : []).map((id) => String(id || "")).filter(Boolean));
     if (!selectedIds.size && !finalOnly) return { deleted: 0, activeSnapshotId: await this.getSetting("activeSnapshotId", "") };
     const db = await this.open();
@@ -1816,13 +1816,17 @@ export class Database {
     const failTransaction = (request) => {
       request.onerror = () => { try { tx.abort(); } catch {} };
     };
+    const report = (phase) => { try { onProgress({ phase, deleted }); } catch {} };
     const deleteByCursor = (store, range, indexName = "") => {
-      const request = (indexName ? store.index(indexName) : store).openCursor(range);
+      if (!indexName) {
+        failTransaction(store.delete(range));
+        return;
+      }
+      const request = store.index(indexName).getAllKeys(range, CHUNK_SIZE);
       request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) return;
-        cursor.delete();
-        cursor.continue();
+        const keys = request.result;
+        for (const key of keys) failTransaction(store.delete(key));
+        if (keys.length === CHUNK_SIZE) deleteByCursor(store, range, indexName);
       };
       failTransaction(request);
     };
@@ -1841,6 +1845,7 @@ export class Database {
             tx.objectStore("analyticsCache").clear();
             deleteComparisonBackfillIndexes(tx);
           }
+          report("committing");
           return;
         }
         const record = cursor.value;
@@ -1849,6 +1854,7 @@ export class Database {
         if (selected) {
           if (id === oldActiveId) replaceActive = true;
           deleted += 1;
+          if (deleted === 1 || deleted % 5 === 0) report("deleting");
           failTransaction(cursor.delete());
           deleteByCursor(tx.objectStore("snapshotChunks"), IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER]));
           deleteByCursor(tx.objectStore("snapshotRoomIndex"), IDBKeyRange.bound([id, "", 0], [id, "\uffff", Number.MAX_SAFE_INTEGER]));
@@ -1875,14 +1881,15 @@ export class Database {
       failTransaction(snapshotRequest);
     };
     failTransaction(activeRequest);
+    report("started");
     await done;
     if (finalOnly) this.finalSnapshotIntegrityCache.clear();
     else for (const id of selectedIds) this.finalSnapshotIntegrityCache.delete(id);
     return { deleted, activeSnapshotId };
   }
 
-  async deleteFinalSnapshots() {
-    return this.deleteSnapshots([], { finalOnly: true });
+  async deleteFinalSnapshots(options = {}) {
+    return this.deleteSnapshots([], { ...options, finalOnly: true });
   }
 
   async clearSnapshots() {
@@ -4139,6 +4146,18 @@ export class Database {
     return record || null;
   }
 
+  async hasSnapshotChunkKeys(metadata) {
+    const { chunkCount } = snapshotChunkLayout(metadata);
+    if (!chunkCount) return true;
+    const db = await this.open();
+    const tx = db.transaction("snapshotChunks", "readonly");
+    const done = transactionDone(tx);
+    const range = IDBKeyRange.bound([metadata.id, 0], [metadata.id, chunkCount - 1]);
+    const count = await requestResult(tx.objectStore("snapshotChunks").count(range));
+    await done;
+    return count === chunkCount;
+  }
+
   async forEachSnapshotChunk(id, visit, { onProgress = null } = {}) {
     const archived = this.#analyticsArchiveSources.get(String(id));
     const { metadata, readChunk } = await this.#snapshotChunkReader(id, archived);
@@ -5256,7 +5275,7 @@ export class Database {
     return { snapshotId: "", recovered: false, unavailable: Boolean(activeId || hasFinal) };
   }
 
-  async saveFinal({ id = crypto.randomUUID(), name, snapshotType, sourceKey = "", createdAt = new Date().toISOString(), processingTimeMs = 0, devices, stagedDeviceQueryId = "", stagedDeviceCount = null, diagnostics = {}, smartroomMacEvidence, comparison = null, comparisonEvents = null, comparisonStream = null, historyPlanId = "", historyPlanEventCount = null, historyPlanBaselineId = "", historyPlanBaselineSignature = "", sourceFiles = [], originalFiles = [], activate = true, updateInventory = true, consumeDevices = false, onProgress = null, signal = null }) {
+  async saveFinal({ id = crypto.randomUUID(), name, snapshotType, sourceKey = "", createdAt = new Date().toISOString(), processingTimeMs = 0, devices, stagedDeviceQueryId = "", stagedDeviceCount = null, diagnostics = {}, smartroomMacEvidence, comparison = null, comparisonEvents = null, comparisonStream = null, historyPlanId = "", historyPlanEventCount = null, historyPlanBaselineId = "", historyPlanBaselineSignature = "", sourceFiles = [], originalFiles = [], activate = true, updateInventory = true, consumeDevices = false, expectedAddressReset = null, onProgress = null, signal = null }) {
     if (comparison && (comparisonEvents || comparisonStream) || comparisonEvents && comparisonStream) throw new Error("Передайте только один вариант сравнения History");
     if (historyPlanId && (comparison || comparisonEvents || comparisonStream)) throw new Error("План History нельзя совмещать с другим вариантом сравнения");
     if (historyPlanId && (!String(historyPlanId).startsWith("history-plan:") || !Number.isSafeInteger(historyPlanEventCount) || historyPlanEventCount < 0)) {
@@ -5293,6 +5312,10 @@ export class Database {
     const reportProgress = (detail) => { try { onProgress?.(detail); } catch {} };
     try {
     if (signal?.aborted) throw new DOMException("Операция отменена", "AbortError");
+    if (expectedAddressReset !== null) {
+      const current = await requestResult(tx.objectStore("settings").get("switchAddressResetAt"));
+      if ((current?.value ?? 0) !== expectedAddressReset) throw new Error("Сопоставления были сброшены во время объединения. Запустите цикл повторно.");
+    }
     const stageStore = usesStagedDevices ? tx.objectStore("legacyObservationQueryScratch") : null;
     if (usesStagedDevices) {
       const stageLease = await requestResult(stageStore.get([stagedDeviceQueryId, "", "lease"]));
@@ -5500,8 +5523,8 @@ export class Database {
       for (const device of cleanChunk) {
         const switchIp = String(device.switchIp || "").trim();
         const address = text(device.address) || text(device.physicalAddress);
-        const addressSource = text(device.fieldSources?.address || device.fieldSources?.physicalAddress);
-        if (isFinalSnapshot(metadata) && !device.switchAddressEvidenceConflict && switchIp && address && !isFloorOnlyAddress(address) && !["Historical switch IP mapping", "Previous Final", CURRENT_SWITCH_ADDRESS_SOURCE].includes(addressSource) && !addressSource.includes("/24")) {
+        const addressField = text(device.address) ? "address" : "physicalAddress";
+        if (isFinalSnapshot(metadata) && switchIp && address && !isFloorOnlyAddress(address) && isObservedSwitchAddress(device, addressField)) {
           const key = `${switchIp}\u0000${address}`;
           if (!addressEvidence.has(key)) addressEvidence.set(key, { switchIp, address, deviceCount: 0, sampleMacs: [] });
           const evidence = addressEvidence.get(key);
@@ -5584,8 +5607,15 @@ export class Database {
           sampleMacs,
         });
       }
+      const previousInventory = new Map();
+      if (updateInventory) {
+        const ids = new Set(cleanChunk.map(({ id }) => id));
+        await Promise.all([...ids].map(async (deviceId) => {
+          previousInventory.set(deviceId, await requestResult(inventory.get(deviceId)));
+        }));
+      }
       if (updateInventory) for (const device of cleanChunk) {
-        const previous = await requestResult(inventory.get(device.id));
+        const previous = previousInventory.get(device.id);
         const inventoryRecord = {
           ...mergeKnownRecord(previous, device),
           firstSeen: previous?.firstSeen || createdAt,
@@ -5603,6 +5633,7 @@ export class Database {
         inventoryRecord.serialKey = keyText(inventoryRecord.serial);
         for (const field of INVENTORY_SORT_FIELDS) if (inventoryRecord[field] === null || inventoryRecord[field] === undefined) inventoryRecord[field] = "";
         inventory.put(setInventoryAlternateMacKeys(inventoryRecord));
+        previousInventory.set(device.id, inventoryRecord);
         const learnedMac = normalizeMac(device.mac);
         const learnedModel = text(device.model);
         if (learnedMac && learnedModel) models.put({ mac: learnedMac, model: learnedModel, updatedAt: createdAt });
@@ -7339,13 +7370,28 @@ export class Database {
     return normalizeIpMappings(await this.getSetting("ipAddressMappings", []));
   }
 
+  async clearSwitchAddressMappings() {
+    const db = await this.open();
+    const tx = db.transaction(["settings", "switchAddressEvidence", "analyticsCache"], "readwrite", { durability: "strict" });
+    const done = transactionDone(tx);
+    const settings = tx.objectStore("settings");
+    const posted = settings.get("switchAddressResetAt");
+    posted.onsuccess = () => {
+      settings.put({ key: "switchAddressResetAt", value: Math.max(Date.now(), Number(posted.result?.value || 0) + 1) });
+      settings.put({ key: "ipAddressMappings", value: [] });
+    };
+    tx.objectStore("switchAddressEvidence").clear();
+    tx.objectStore("analyticsCache").clear();
+    await done;
+  }
+
   async saveIpAddressMappings(records) {
     const normalized = normalizeIpMappings(records);
     await this.setSetting("ipAddressMappings", normalized);
     return normalized;
   }
 
-  async mergeIpAddressMappings(records, { overwriteExisting = true } = {}) {
+  async mergeIpAddressMappings(records, { overwriteExisting = true, expectedAddressReset = null } = {}) {
     const incomingAccumulator = createIpMappingAccumulator();
     for await (const record of records || []) incomingAccumulator.accept(record);
     const incoming = incomingAccumulator.finishMap();
@@ -7355,6 +7401,10 @@ export class Database {
     const done = transactionDone(tx);
     try {
       const settings = tx.objectStore("settings");
+      if (expectedAddressReset !== null) {
+        const current = await requestResult(settings.get("switchAddressResetAt"));
+        if ((current?.value ?? 0) !== expectedAddressReset) throw new Error("Сопоставления были сброшены во время автоопределения.");
+      }
       const stored = await requestResult(settings.get("ipAddressMappings"));
       const byIp = new Map(normalizeIpMappings(stored?.value || []).map((item) => [item.switchIp, item]));
       for (const [switchIp, item] of incoming) {
@@ -7911,29 +7961,59 @@ export class Database {
     return Array.isArray(rows) ? rows.map(normalizeApplicationLogEntry).filter(Boolean) : [];
   }
 
-  async dataDirectoryHandle() {
+  async dataDirectoryConfiguration() {
     const db = await this.open();
     const tx = db.transaction("fileHandles", "readonly");
     const record = await requestResult(tx.objectStore("fileHandles").get("data-directory"));
     await transactionDone(tx);
-    return record?.handle || null;
+    return { handle: record?.handle || null, mode: record?.mode === "reader" ? "reader" : "publisher", connectionId: record?.connectionId || "" };
   }
 
-  async setDataDirectoryHandle(handle) {
+  async dataDirectoryHandle() {
+    return (await this.dataDirectoryConfiguration()).handle;
+  }
+
+  async setDataDirectoryHandle(handle, { mode = "publisher" } = {}) {
     if (!handle || handle.kind !== "directory") throw new Error("Выбранный объект не является папкой данных");
     const db = await this.open();
-    const tx = db.transaction("fileHandles", "readwrite");
-    tx.objectStore("fileHandles").put({ key: "data-directory", handle });
+    const tx = db.transaction(["fileHandles", "settings"], "readwrite");
+    tx.objectStore("fileHandles").put({ key: "data-directory", handle, mode, connectionId: crypto.randomUUID() });
+    tx.objectStore("settings").delete("dataDirectoryArchiveStamp");
     await transactionDone(tx);
+  }
+
+  async sharedFolderCache() {
+    const db = await this.open();
+    const tx = db.transaction("fileHandles", "readonly");
+    const done = transactionDone(tx);
+    const record = await requestResult(tx.objectStore("fileHandles").get("data-directory-cache"));
+    await done;
+    return record || null;
+  }
+
+  async setSharedFolderCache(cache, connectionId) {
+    const db = await this.open();
+    const tx = db.transaction("fileHandles", "readwrite");
+    const done = transactionDone(tx);
+    const store = tx.objectStore("fileHandles");
+    const source = await requestResult(store.get("data-directory"));
+    const matched = source?.mode === "reader" && source.connectionId === connectionId;
+    if (matched) store.put({ key: "data-directory-cache", ...cache, connectionId });
+    await done;
+    return matched;
   }
 
   async disconnectDataDirectory() {
     const db = await this.open();
     const tx = db.transaction(["fileHandles", "settings"], "readwrite");
     const done = transactionDone(tx);
-    tx.objectStore("fileHandles").delete("data-directory");
+    const handles = tx.objectStore("fileHandles");
+    handles.delete("data-directory");
+    const cache = await requestResult(handles.get("data-directory-cache"));
+    handles.delete("data-directory-cache");
     tx.objectStore("settings").delete("dataDirectoryArchiveStamp");
     await done;
+    return cache;
   }
 
   async workspaceSourceFileHandles() {
@@ -9172,6 +9252,7 @@ export class Database {
       reportRestoreProgress("history", page.length);
     }
 
+    const sourceSwitchAddressResetAt = Number((await this.#localArchiveRecord(archiveId, "settings", "switchAddressResetAt"))?.value || 0);
     const simpleCollections = [
       ["settings", (item) => item?.key, (store, item) => store.add(item)],
       ["dataQualityReports", (item) => item?.id, (store, item) => store.add(item)],
@@ -9184,9 +9265,12 @@ export class Database {
     for (const [collection, keyFor, write] of simpleCollections) {
       for await (const page of this.#localArchivePages(archiveId, collection, collection === "oui" ? ARCHIVE_RESTORE_OUI_BATCH_SIZE : ARCHIVE_PAGE_SIZE)) {
         const db = await this.open();
-        const tx = db.transaction(collection, "readwrite");
+        const tx = db.transaction(collection === "switchAddressEvidence" ? [collection, "settings"] : collection, "readwrite");
         const done = transactionDone(tx);
         const store = tx.objectStore(collection);
+        const destinationSwitchAddressResetAt = collection === "settings" || collection === "switchAddressEvidence"
+          ? Number((await requestResult(tx.objectStore("settings").get("switchAddressResetAt")))?.value || 0) : 0;
+        const acceptSwitchAddresses = sourceSwitchAddressResetAt >= destinationSwitchAddressResetAt;
         const addIfMissing = (item) => {
           const request = store.add(item);
           request.onerror = (event) => {
@@ -9198,7 +9282,7 @@ export class Database {
           };
         };
         if (collection === "switchAddressEvidence") {
-          await Promise.all(page.map(async ({ value: item }) => {
+          if (acceptSwitchAddresses) await Promise.all(page.map(async ({ value: item }) => {
             const key = keyFor(item);
             if (key === null || key === undefined || key === false) return;
             if (!await requestResult(store.get(key))) write(store, item);
@@ -9215,6 +9299,7 @@ export class Database {
             if (key === null || key === undefined || key === false) continue;
             if (collection === "settings" && (key === MAIN_MAC_TOTAL_KEY || key.startsWith(MAIN_MAC_BUCKET_PREFIX) || key.startsWith(SMARTROOM_MAC_BUCKET_PREFIX))) continue;
             if (collection === "settings" && key === "ipAddressMappings") {
+              if (!acceptSwitchAddresses) continue;
               ipMappingMerges.push((async () => {
                 const existing = await requestResult(store.get(key));
                 if (existing) {
@@ -10066,10 +10151,14 @@ export class Database {
       }
     }
     const settingsStore = tx.objectStore("settings");
+    const sourceSwitchAddressResetAt = Number((archive.settings || []).find(({ key }) => key === "switchAddressResetAt")?.value || 0);
+    const destinationSwitchAddressResetAt = Number((await requestResult(settingsStore.get("switchAddressResetAt")))?.value || 0);
+    const acceptSwitchAddresses = sourceSwitchAddressResetAt >= destinationSwitchAddressResetAt;
     await mergeMainMacBuckets(settingsStore, archivedMainMacBuckets(archive.settings || []));
     await mergeMainMacBuckets(settingsStore, archivedMainMacBuckets(archive.settings || [], SMARTROOM_MAC_BUCKET_PREFIX), "");
     for (const item of archive.settings || []) {
       if (item?.key === MAIN_MAC_TOTAL_KEY || item?.key?.startsWith(MAIN_MAC_BUCKET_PREFIX) || item?.key?.startsWith(SMARTROOM_MAC_BUCKET_PREFIX)) continue;
+      if (item?.key === "ipAddressMappings" && !acceptSwitchAddresses) continue;
       if (item?.key && !(await requestResult(settingsStore.get(item.key)))) settingsStore.put(item);
     }
     const modelStore = tx.objectStore("knownModels");
@@ -10077,7 +10166,7 @@ export class Database {
     const ouiStore = tx.objectStore("oui");
     for (const item of archive.oui || []) if (item?.prefix && !(await requestResult(ouiStore.get(item.prefix)))) ouiStore.put(item);
     const evidenceStore = tx.objectStore("switchAddressEvidence");
-    for (const item of archive.switchAddressEvidence || []) if (item?.switchIp && item?.address && item?.snapshotId) {
+    for (const item of archive.switchAddressEvidence || []) if (acceptSwitchAddresses && item?.switchIp && item?.address && item?.snapshotId) {
       const key = [item.switchIp, item.address, item.snapshotId];
       if (!await requestResult(evidenceStore.get(key))) evidenceStore.put(item);
     }

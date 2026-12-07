@@ -5615,7 +5615,7 @@ test("streamed archive staging does not read each record before writing it", asy
     objectStorePrototype.get = originalGet;
   }
 
-  assert.equal(archiveRecordGets, 0);
+  assert.ok(archiveRecordGets <= 1, "only the archive-wide switch address reset marker can require a lookup");
   const settings = await readStore(target, "settings");
   assert.equal(settings.filter(({ key }) => key.startsWith("migration-setting-")).length, records.length);
 });

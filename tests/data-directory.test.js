@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   MAX_DIRECTORY_ARCHIVE_BYTES,
   PORTABLE_ARCHIVE_FILENAME,
+  directoryArchiveStamp,
   getDirectoryArchiveFile,
   pickDataDirectory,
   queryDirectoryPermission,
@@ -96,6 +97,33 @@ test("directory archive writer pipes the portable stream to one file", async () 
   assert.equal(fileName, PORTABLE_ARCHIVE_FILENAME);
   assert.equal(created, true);
   assert.equal(contents, "portable-data");
+});
+
+test("reader only requests read permission and publisher refuses an archive changed during streaming", async () => {
+  const calls = [];
+  const permission = { queryPermission: async ({ mode }) => { calls.push(mode); return "granted"; } };
+  await pickDataDirectory(async ({ mode }) => { calls.push(mode); return permission; }, "read");
+  await queryDirectoryPermission(permission, "read");
+  assert.deepEqual(calls, ["read", "read"]);
+
+  let published = { name: PORTABLE_ARCHIVE_FILENAME, lastModified: 1, size: 200 };
+  let closed = false;
+  let aborted = false;
+  const handle = {
+    name: "shared",
+    getFileHandle: async () => ({
+      getFile: async () => published,
+      createWritable: async () => new globalThis.WritableStream({
+        write() { published = { ...published, lastModified: 2 }; },
+        close() { closed = true; },
+        abort() { aborted = true; },
+      }),
+    }),
+  };
+  const stream = new globalThis.Blob(["contents"]).stream();
+  await assert.rejects(writeDirectoryArchive(handle, stream, { expectedStamp: directoryArchiveStamp(handle, published) }), /Архив изменился/);
+  assert.equal(closed, false);
+  assert.equal(aborted, true);
 });
 
 test("portable archive writers serialize across cloned directory handles", async () => {

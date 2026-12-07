@@ -802,12 +802,13 @@ test("data-directory archive restores after the first screen and preserves the a
   assert.ok(databaseOpen >= 0 && databaseOpen < restoreCall, "open IndexedDB before checking the retained directory handle");
   const ready = bootstrap.indexOf('document.documentElement.dataset.appReady = "true"');
   assert.ok(finalRecovery < ready && ready < restoreCall, "show the local Final before archive maintenance");
-  assert.match(restore, /const handle = await database\.dataDirectoryHandle\(\)[\s\S]*?state\.dataDirectoryHandle = handle/);
-  assert.match(restore, /const permission = await queryDirectoryPermission\(handle\)[\s\S]*?state\.dataDirectoryPermission = permission/);
-  assert.match(readFileSync("src/data/data-directory.js", "utf8"), /async function queryDirectoryPermission\(handle\)\s*\{[^}]*try\s*\{[^}]*await handle\.queryPermission\(\{ mode: "readwrite" \}\)[^}]*\}\s*catch\s*\{[^}]*return "unavailable"/);
-  assert.ok(restore.indexOf("if (state.dataDirectoryPermission !== \"granted\") return false") < restore.indexOf("getDirectoryArchiveFile(handle)"));
+  assert.match(restore, /await workspaceDatabase\.dataDirectoryConfiguration\(\)[\s\S]*?state\.dataDirectoryHandle = handle/);
+  assert.match(restore, /const permission = await queryDirectoryPermission\(handle, reader \? "read" : "readwrite"\)[\s\S]*?state\.dataDirectoryPermission = permission/);
+  assert.match(readFileSync("src/data/data-directory.js", "utf8"), /async function queryDirectoryPermission\(handle, mode = "readwrite"\)\s*\{[^}]*try\s*\{[^}]*await handle\.queryPermission\(\{ mode \}\)[^}]*\}\s*catch\s*\{[^}]*return "unavailable"/);
+  const permissionGuard = restore.indexOf('if (state.dataDirectoryPermission !== "granted") return openedCachedCopy');
+  assert.ok(permissionGuard >= 0 && permissionGuard < restore.indexOf("getDirectoryArchiveFile(handle)"));
   assert.match(restore, /await importPortableArchiveFile\(file, \{ preserveActiveSnapshot: true, reportProgress: !skipUnchanged, signal \}\)/);
-  assert.match(restore, /Автовосстановление не выполнено; файл не перезаписан/);
+  assert.match(restore, /Не удалось загрузить базу из папки/);
   assert.doesNotMatch(restore, /clearFinalHistory|deleteSnapshot|deleteDatabase/);
 });
 
@@ -815,7 +816,7 @@ test("directory archive sync serializes writes and retries when IndexedDB change
   const app = readFileSync("src/app.js", "utf8");
   const once = app.slice(app.indexOf("async function synchronizeDataDirectoryArchiveOnce()"), app.indexOf("\nfunction synchronizeDataDirectoryArchive()"));
   assert.match(app, /runCoalescedTask\(state, synchronizeDataDirectoryArchiveOnce,\s*\{\s*runningKey: "dataDirectorySyncing",\s*pendingKey: "dataDirectorySyncRequested"/);
-  assert.match(once, /await writeDirectoryArchive\(handle, portableDatabaseArchiveStream\(\), \{ signal \}\)/);
+  assert.match(once, /await writeDirectoryArchive\(handle, portableDatabaseArchiveStream\(\), \{ signal, expectedStamp \}\)/);
   assert.match(app, /function portableDatabaseArchiveOptions\(\)\s*\{\s*return\s*\{\s*readLegacyTaskQueueFile:\s*\(source, observation\) => readLegacyTaskQueueFileFromSQLite\(source, observation\)/);
   assert.match(app, /database\.createLocalArchive\(\$\("#localArchiveName"\)\.value, \{\s*\.\.\.portableDatabaseArchiveOptions\(\),/);
   assert.match(once, /if \(handle !== state\.dataDirectoryHandle\)\s*\{\s*state\.dataDirectorySyncRequested = true;/);
@@ -829,7 +830,7 @@ test("portable app schedules streaming Final XLSX autosaves only through the gra
   const html = readFileSync("index.html", "utf8");
   assert.match(html, /id="autoSaveStatus"/);
   assert.match(app, /setInterval\(requestFinalAutoSaveIfDue, AUTO_SAVE_INTERVAL_MS\)/);
-  assert.match(app, /document\.addEventListener\("visibilitychange", \(\) => \{[\s\S]*?document\.visibilityState === "visible"\) requestFinalAutoSaveIfDue\(\)/);
+  assert.match(app, /document\.addEventListener\("visibilitychange", \(\) => \{[\s\S]*?document\.visibilityState === "visible"\) \{\s*requestFinalAutoSaveIfDue\(\)/);
   assert.match(app, /function requestFinalAutoSaveIfDue\(now = Date\.now\(\)\)[\s\S]*?isAutoSaveDue\(state\.autoSaveLastAttemptAt, now\)/);
   const autoSaveModule = readFileSync("src/core/auto-save.js", "utf8");
   assert.match(autoSaveModule, /export function isAutoSaveDue\(/);
@@ -861,7 +862,7 @@ test("closing the app cancels active work and stops browser-owned background sch
   assert.match(cleanup, /abortActive: cancelActiveProcess/);
   assert.match(cleanup, /invalidatePending: invalidateAnalyticsRequests/);
   assert.match(app, /function invalidateAnalyticsRequests\(\) \{\s*analyticsIdleScheduler\.cancel\(\);\s*state\.analyticsRequests\.invalidate\(\);/);
-  assert.match(cleanup, /intervalTimers: \[state\.autoSaveTimer, state\.analyticsAutoRefreshTimer, state\.engineeringSessionTimer, state\.workspaceAutosaveTimer\]/);
+  assert.match(cleanup, /intervalTimers: \[state\.autoSaveTimer, state\.analyticsAutoRefreshTimer, state\.engineeringSessionTimer, state\.workspaceAutosaveTimer, state\.sharedFolderTimer\]/);
   assert.match(cleanup, /stopScheduledBatch\(/);
   assert.match(cleanup, /legacyTaskSchedulers\.values\(\)/);
   assert.match(cleanup, /legacyTaskSchedulers\.clear\(\)/);
@@ -1505,7 +1506,7 @@ test("the application opens one shared current IndexedDB version without a legac
   assert.match(database, /createIndex\("by_identity_lookup", "identityLookupKeys", \{ unique: false, multiEntry: true \}\)/);
   assert.match(database, /indexedDB\.open\(this\.name, DB_VERSION\)/);
   assert.equal((database.match(/indexedDB\.open\(/g) || []).length, 1);
-  assert.match(app, /import \{ Database, database, databaseNameFromSearch \} from "\.\/data\/database\.js"/);
+  assert.match(app, /import \{ Database, database as workspaceDatabase, databaseNameFromSearch \} from "\.\/data\/database\.js"/);
   assert.match(diagnostics, /runBrowserDiagnostics\(\{ database,/);
   assert.doesNotMatch(app, /indexedDB\.open\([^,]+,\s*4\)/);
 });
@@ -1987,9 +1988,9 @@ test("upload history screen searches, pages and opens successful Final snapshots
   assert.match(app, /countUploadHistorySnapshotCandidates\(state\.snapshotMetadata, candidateFilters\)/);
   assert.match(app, /snapshotsCanonical: state\.snapshotMetadataCanonical/);
   assert.doesNotMatch(app, /filterUploadHistorySnapshots\(state\.snapshotMetadata/);
-  assert.match(app, /database\.deleteSnapshots\(ids\)/);
+  assert.match(app, /database\.deleteSnapshots\(targets\.map\(\(\{ id \}\) => id\), options\)/);
   assert.match(app, /state\.snapshotMetadata\s*=\s*await database\.listSnapshots\(\{\s*includeDiagnostics: false, finalOnly: true, catalogOnly: true, verifyFinalIntegrity, skipArchivedIntegrity:/);
-  assert.match(app, /database\.deleteFinalSnapshots\(\)/);
+  assert.match(app, /database\.deleteFinalSnapshots\(options\)/);
   assert.match(app, /state\.uploadHistory\.selectedIds\.add/);
   assert.match(app, /const metadataMatchesQuery = Boolean\(query && metadataText\.includes\(query\)\)/);
   assert.match(app, /synchronizeDataDirectoryArchive\(\)/);
@@ -2008,11 +2009,11 @@ test("selected snapshot deletion scans metadata by cursor instead of materializi
 
 test("clear Final history uses cursor deletion instead of materializing every Final ID", () => {
   const app = readFileSync("src/app.js", "utf8");
-  const start = app.indexOf("async function clearFinalHistory() {");
+  const start = app.indexOf("async function deleteFinalHistory(all = false) {");
   const end = app.indexOf("async function searchUploadHistory(", start);
   assert.ok(start >= 0 && end > start);
   const clear = app.slice(start, end);
-  assert.match(clear, /database\.deleteFinalSnapshots\(\)/);
+  assert.match(clear, /database\.deleteFinalSnapshots\(options\)/);
   assert.doesNotMatch(clear, /snapshotMetadata\.map\(/);
 });
 
@@ -3643,9 +3644,11 @@ test("batch queue commits each pair serially and applies its explicit failure po
   assert.match(batch, /batchFailureAction\(failurePolicy, error\) === "stop"/);
   assert.match(batch, /pair\.status = error\?\.name === "AbortError" \? "cancelled" : "error"/);
   assert.match(runBatch, /state\.batch\.failurePolicy/);
-  assert.match(app, /pair\.status === "cancelled" \? pair\.errorMessage/);
+  assert.match(app, /const failed = \["error", "cancelled"\]\.includes\(pair\.status\)/);
+  assert.match(app, /успешно \$\{successful\} из \$\{total\}[\s\S]*?не объединено \$\{total - successful\}/);
   assert.match(app, /pair\.queueMessage \|\|/);
-  assert.match(runBatch, /onStart:[\s\S]*?refreshBatchValidation\(\)/);
+  assert.match(runBatch, /onStart:[\s\S]*?renderPair\(pair, index\)/);
+  assert.doesNotMatch(runBatch, /refreshBatchValidation\(\)/);
   assert.doesNotMatch(queueRunner, /Promise\.all/);
 });
 
@@ -3748,7 +3751,7 @@ test("source-key reuse includes a bounded streaming digest of each imported file
   const digest = readFileSync("src/core/incremental-sha256.js", "utf8");
   const sourceKey = readFileSync("src/core/source-key.js", "utf8");
   assert.match(app, /sourceDigests\[role\] = await sha256File\(file/);
-  assert.match(app, /buildSourceKey\(\{ strategy, files, mappings, sourceDigests, mergeVersion: 3 \}\)/);
+  assert.match(app, /buildSourceKey\(\{ strategy, files, mappings, sourceDigests, mergeVersion: 3, addressReset \}\)/);
   assert.match(sourceKey, /sha256: String\(sourceDigests\[role\] \|\| ""\)/);
   assert.match(digest, /file\.slice\(offset, Math\.min\(fileSize, offset \+ chunkSize\)\)\.arrayBuffer\(\)/);
   assert.match(digest, /typeof file\?\.stream === "function"/);

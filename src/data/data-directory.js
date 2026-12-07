@@ -33,10 +33,10 @@ function withDirectoryFileLock(handle, fileName, write) {
   });
 }
 
-export async function queryDirectoryPermission(handle) {
+export async function queryDirectoryPermission(handle, mode = "readwrite") {
   if (!handle || typeof handle.queryPermission !== "function") return "unavailable";
   try {
-    return await handle.queryPermission({ mode: "readwrite" });
+    return await handle.queryPermission({ mode });
   } catch {
     // A persisted handle can become invalid between sessions. Keep startup usable
     // and let the UI offer a fresh folder selection instead of aborting bootstrap.
@@ -44,13 +44,13 @@ export async function queryDirectoryPermission(handle) {
   }
 }
 
-export async function requestDirectoryPermission(handle) {
+export async function requestDirectoryPermission(handle, mode = "readwrite") {
   if (!handle || typeof handle.requestPermission !== "function") return "unavailable";
-  return handle.requestPermission({ mode: "readwrite" });
+  return handle.requestPermission({ mode });
 }
 
-export async function reauthorizeDirectoryHandle(handle, { onPermission, onDenied, onGranted } = {}) {
-  const permission = await requestDirectoryPermission(handle);
+export async function reauthorizeDirectoryHandle(handle, { mode = "readwrite", onPermission, onDenied, onGranted } = {}) {
+  const permission = await requestDirectoryPermission(handle, mode);
   await onPermission?.(permission);
   if (permission !== "granted") {
     await onDenied?.(permission);
@@ -60,10 +60,10 @@ export async function reauthorizeDirectoryHandle(handle, { onPermission, onDenie
   return { permission, granted: true };
 }
 
-export async function pickDataDirectory(picker) {
+export async function pickDataDirectory(picker, mode = "readwrite") {
   if (typeof picker !== "function") throw new TypeError("Для выбора папки нужен browser picker");
   try {
-    return await picker({ mode: "readwrite" });
+    return await picker({ mode });
   } catch (error) {
     if (error?.name === "AbortError") return null;
     throw error;
@@ -85,11 +85,24 @@ export async function getDirectoryArchiveFile(handle) {
   return file;
 }
 
-export async function writeDirectoryArchive(handle, stream, { maxBytes = MAX_DIRECTORY_ARCHIVE_BYTES, signal } = {}) {
+export function directoryArchiveStamp(handle, file) {
+  return file ? JSON.stringify([handle.name, file.name, file.size, file.lastModified]) : "";
+}
+
+function assertArchiveStamp(handle, file, expected) {
+  if (directoryArchiveStamp(handle, file) !== expected) {
+    throw new Error("Архив изменился в общей папке. Проверьте его и заново подключите папку перед записью.");
+  }
+}
+
+export async function writeDirectoryArchive(handle, stream, { maxBytes = MAX_DIRECTORY_ARCHIVE_BYTES, signal, expectedStamp } = {}) {
   return withDirectoryFileLock(handle, PORTABLE_ARCHIVE_FILENAME, async () => {
     signal?.throwIfAborted();
+    if (expectedStamp !== undefined) assertArchiveStamp(handle, await getDirectoryArchiveFile(handle), expectedStamp);
     const fileHandle = await handle.getFileHandle(PORTABLE_ARCHIVE_FILENAME, { create: true });
-    const writable = await fileHandle.createWritable();
+    const before = expectedStamp === undefined ? "" : directoryArchiveStamp(handle, await fileHandle.getFile());
+    if (expectedStamp) assertArchiveStamp(handle, await fileHandle.getFile(), expectedStamp);
+    const writable = await fileHandle.createWritable({ mode: "exclusive" });
     try {
       let bytesWritten = 0;
       const limited = stream.pipeThrough(new globalThis.TransformStream({
@@ -99,7 +112,11 @@ export async function writeDirectoryArchive(handle, stream, { maxBytes = MAX_DIR
           controller.enqueue(chunk);
         },
       }));
-      await limited.pipeTo(writable, { signal });
+      await limited.pipeTo(writable, { signal, preventClose: true });
+      signal?.throwIfAborted();
+      if (expectedStamp !== undefined) assertArchiveStamp(handle, await getDirectoryArchiveFile(handle), before);
+      signal?.throwIfAborted();
+      await writable.close();
     } catch (error) {
       try { await writable.abort(error); } catch { /* Preserve the original write error. */ }
       throw error;

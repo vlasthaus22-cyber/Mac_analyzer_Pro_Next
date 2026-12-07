@@ -743,6 +743,11 @@ export async function deleteOptionalHostSnapshots(snapshotIds, options = {}) {
   if (new Set(normalized).size !== normalized.length) throw new Error("Список выбранных Final содержит повторяющийся ID");
   const deletedIds = [];
   const failures = [];
+  const report = () => {
+    try { options.onProgress?.({ deleted: deletedIds.length, failed: failures.length, total: normalized.length }); }
+    catch { /* An observer error must not affect database deletion. */ }
+  };
+  report();
   for (const snapshotId of normalized) {
     try {
       await deleteOptionalHostSnapshot(snapshotId, options);
@@ -750,6 +755,7 @@ export async function deleteOptionalHostSnapshots(snapshotIds, options = {}) {
     } catch (error) {
       failures.push({ snapshotId, message: error?.message || String(error) });
     }
+    report();
   }
   return { deletedIds, failures };
 }

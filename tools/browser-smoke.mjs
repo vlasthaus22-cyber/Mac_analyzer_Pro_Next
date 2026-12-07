@@ -541,7 +541,7 @@ if (process.argv.includes("--batch-direct-start-regression-only")) {
   extras = await optionalState();
   if (extras.checked || extras.value || !extras.disabled) throw new Error("Disabling extras must discard their source mapping");
   await evaluate("window.confirm=(message)=>{window.__directBatchPrompts.push(message);return true};document.querySelector('#runBatchButton').click();document.querySelector('#runBatchButton').click()");
-  await check("document.querySelector('#batchStartStatus').textContent.includes('успешно 2, ошибок 0') && !document.querySelector('#runBatchButton').disabled", "Two cycles committed after direct start");
+  await check("document.querySelector('#batchStartStatus').textContent.includes('успешно 2 из 2 (новых 2, повторно 0) · не объединено 0') && !document.querySelector('#runBatchButton').disabled", "Two cycles committed after direct start");
   const completed = await evaluate("({status:document.querySelector('#databaseStatus').textContent,prompts:window.__directBatchPrompts.length})");
   if (!completed.status.includes("2 снимок объединения") || !completed.status.includes("2 в активном") || completed.prompts !== 2) throw new Error("Direct start duplicated or lost cycles: "+JSON.stringify(completed));
   const layout = [];
@@ -676,6 +676,50 @@ if (process.argv.includes("--absence-filters-compact-dashboard-only")) {
     throw new Error("The workbook did not preserve the current streak, threshold and report filters");
   }
   console.log(JSON.stringify({ dashboardCounts, compact, threshold: 15, matched: 2, exported: 1, ok: true }));
+  await command("Browser.close");
+  socket.close();
+  process.exit(0);
+}
+
+if (process.argv.includes("--shared-folder-maintenance-only")) {
+  const check = async (expression, label) => {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (await evaluate(expression)) return;
+      await wait(100);
+    }
+    const status = await evaluate(`({folder:document.querySelector('#dataDirectoryStatus')?.textContent, header:document.querySelector('#databaseStatus')?.textContent,error:document.querySelector('#errorBanner')?.textContent})`);
+    throw new Error(`${label}: ${JSON.stringify(status)}`);
+  };
+  await openArchiveDataView();
+  await evaluate(`(()=>{window.confirm=()=>true;document.querySelector('#ipMappingSwitchInput').value='10.98.0.2';document.querySelector('#ipMappingAddressInput').value='Old Smoke Address';document.querySelector('#addIpMappingButton').click()})()`);
+  await check("document.querySelector('#ipMappingList').textContent.includes('Old Smoke Address')", "Save a switch-address rule");
+  await evaluate(`(()=>new Promise((resolve,reject)=>{const open=indexedDB.open(new URL(location.href).searchParams.get('db'));open.onerror=()=>reject(open.error);open.onsuccess=()=>{const db=open.result;const tx=db.transaction('switchAddressEvidence','readwrite');tx.objectStore('switchAddressEvidence').put({switchIp:'10.98.0.2',address:'Old Smoke Address',snapshotId:'seeded-evidence'});tx.oncomplete=()=>{db.close();resolve(true)};tx.onerror=()=>{db.close();reject(tx.error)}}}))()`);
+  await evaluate("document.querySelector('#clearIpMappingsButton').click()");
+  await check("document.querySelector('#ipMappingStatus').textContent.includes('Правила и наблюдения удалены') && !document.querySelector('#ipMappingList').textContent.includes('Old Smoke Address')", "Clear switch-address rules from the interface");
+  const remainingEvidence = await evaluate(`(()=>new Promise((resolve,reject)=>{const open=indexedDB.open(new URL(location.href).searchParams.get('db'));open.onerror=()=>reject(open.error);open.onsuccess=()=>{const db=open.result;const tx=db.transaction('switchAddressEvidence','readonly');const count=tx.objectStore('switchAddressEvidence').count();tx.oncomplete=()=>{db.close();resolve(count.result)};tx.onerror=()=>{db.close();reject(tx.error)}}}))()`);
+  if (remainingEvidence !== 0) throw new Error("Old switch-address observations survived the reset");
+  await evaluate(`(async()=>{const root=await navigator.storage.getDirectory();window.__sharedFolder=await root.getDirectoryHandle(crypto.randomUUID(),{create:true});Object.defineProperty(window,"showDirectoryPicker",{configurable:true,value:async({mode})=>{window.__folderPickerMode=mode;return window.__sharedFolder}})})()`);
+  const publish = (name, count, includeOld = false) => {
+    const final = {
+      id: "shared-current", name, createdAt: "2026-12-07T10:00:00Z",
+      devices: Array.from({ length: count }, (_, index) => ({ id: `shared-${index}`, mac: `00:00:00:00:00:0${index}` })),
+    };
+    const snapshots = includeOld ? [{ id: "shared-old", name: "Old Shared", createdAt: "2026-12-06T10:00:00Z", devices: [] }, final] : [final];
+    const archive = JSON.stringify({ format: "MAC_ANALYZER_NEXT_ARCHIVE", version: 1, snapshots });
+    return evaluate(`(async()=>{const handle=await window.__sharedFolder.getFileHandle('mac-analyzer-data.madb',{create:true});const writer=await handle.createWritable();await writer.write(${JSON.stringify(archive)});await writer.close()})()`);
+  };
+  await publish("Shared First", 1, true);
+  await evaluate(`document.querySelector('#chooseSharedDataDirectoryButton').click()`);
+  await check("window.__folderPickerMode==='read' && document.querySelector('#databaseStatus').textContent.includes('2 снимок объединения · 1 в активном') && !document.querySelector('#refreshSharedDataDirectoryButton').hidden", "Open published database in read mode");
+  await publish("Shared Updated", 2);
+  await evaluate(`document.querySelector('#refreshSharedDataDirectoryButton').click()`);
+  await check("document.querySelector('#databaseStatus').textContent.includes('1 снимок объединения · 2 в активном') && document.querySelector('#snapshotList').textContent.includes('Shared Updated') && !document.querySelector('#snapshotList').textContent.includes('Old Shared')", "Apply edits to a stable ID and reflect published removal");
+  await evaluate(`(async()=>{const handle=await window.__sharedFolder.getFileHandle('mac-analyzer-data.madb');const writer=await handle.createWritable();await writer.write('invalid archive');await writer.close();document.querySelector('#refreshSharedDataDirectoryButton').click()})()`);
+  await check("document.querySelector('#dataDirectoryStatus').textContent.includes('Не удалось загрузить базу') && document.querySelector('#databaseStatus').textContent.includes('1 снимок объединения · 2 в активном')", "Keep last validated copy when folder file is invalid");
+  await evaluate(`document.querySelector('#disconnectDataDirectoryButton').click()`);
+  await check("document.querySelector('#databaseStatus').textContent.includes('0 снимок объединения') && document.querySelector('#disconnectDataDirectoryButton').hidden", "Disconnect returns to the intact local database");
+  await evaluate(`(async()=>{const handle=await window.__sharedFolder.getFileHandle('mac-analyzer-data.madb');if(await (await handle.getFile()).text()!=='invalid archive')throw new Error('Reader modified the folder')})()`);
+  console.log(JSON.stringify({sharedFolderMaintenanceOnly:true, switchAddressReset:true, exactPublishedCopy:true, corruptArchiveKeptPrevious:true, localDatabasePreserved:true, ok:true}));
   await command("Browser.close");
   socket.close();
   process.exit(0);

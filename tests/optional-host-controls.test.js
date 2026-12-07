@@ -530,7 +530,7 @@ test("optional host snapshot list selects the current bounded page and deletes o
   assert.match(app, /data-optional-host-snapshot-select="\$\{escapeHtml\(snapshot\.id\)\}"/);
   assert.match(app, /selected = optionalHostSnapshotPage\.items\.filter\(\(\{ id \}\) => optionalHostSnapshotPage\.selected\.has\(id\)\)/);
   assert.match(app, /Each Final is deleted in a separate transaction|Каждый снимок объединения удаляется отдельной транзакцией/);
-  assert.match(app, /deleteOptionalHostSnapshots\(selected\.map\(\(\{ id \}\) => id\)\)/);
+  assert.match(app, /deleteOptionalHostSnapshots\(selected\.map\(\(\{ id \}\) => id\), \{\s*onProgress:/);
   assert.match(app, /result\.failures\.map\(\(\{ snapshotId, message \}\)/);
   assert.match(app, /updateOptionalHostSnapshotSelectionUi\(\)/);
 });

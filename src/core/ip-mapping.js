@@ -134,6 +134,11 @@ export function applyIpMapping(device, mappings, settings = { enabled: true, par
   return true;
 }
 
+export function isObservedSwitchAddress(device, field = "address") {
+  const source = text(device?.fieldSources?.[field]);
+  return !device?.switchAddressEvidenceConflict && (!source || source === "Main" || source === "SmartRoom");
+}
+
 export function createIpMappingDetector(existing = []) {
   const known = new Map(normalizeIpMappings(existing).map((item) => [item.switchIp, item]));
   const candidates = new Map();
@@ -141,7 +146,7 @@ export function createIpMappingDetector(existing = []) {
     for (const device of Array.isArray(devices) ? devices : []) {
       const switchIp = normalizeIp(device?.switchIp);
       const address = text(device?.address);
-      if (!switchIp || !address || isFloorOnlyAddress(address) || /^(unknown|none|не указано)$/i.test(address)) continue;
+      if (!switchIp || !address || !isObservedSwitchAddress(device) || isFloorOnlyAddress(address) || /^(unknown|none|не указано)$/i.test(address)) continue;
       if (!candidates.has(switchIp)) candidates.set(switchIp, new Set());
       candidates.get(switchIp).add(address);
     }
