@@ -2559,7 +2559,7 @@ if (process.argv.includes("--table-context-actions-only")) {
 
 if (process.argv.includes("--data-directory-reauthorize-only")) {
   const opfsDirectoryName = `mac-analyzer-smoke-${crypto.randomUUID()}`;
-  const installDirectoryShim = `(()=>{const run=async()=>{const root=await navigator.storage.getDirectory();const name=${JSON.stringify(opfsDirectoryName)};const directory=await root.getDirectoryHandle(name,{create:true});const proto=Object.getPrototypeOf(directory);const nativeQuery=proto.queryPermission;const nativeGetFileHandle=proto.getFileHandle;const nativeRequest=proto.requestPermission;if(typeof nativeQuery!=="function"||typeof nativeRequest!=="function")throw new Error("File System Access permission methods are unavailable");Object.defineProperty(proto,"queryPermission",{configurable:true,value:async function(options){const forced=sessionStorage.getItem("mac-analyzer-smoke-fsa-permission");return forced||nativeQuery.call(this,options)}});Object.defineProperty(proto,"getFileHandle",{configurable:true,value:async function(fileName,options){if(this.name===name&&fileName==="mac-analyzer-data.madb"&&options?.create===false)throw new DOMException("Synthetic smoke archive is absent","NotFoundError");return nativeGetFileHandle.call(this,fileName,options)}});Object.defineProperty(proto,"requestPermission",{configurable:true,value:async function(options){globalThis.__smokeRequestPermissionCalls=(globalThis.__smokeRequestPermissionCalls||0)+1;globalThis.__smokeRequestPermissionActivation=navigator.userActivation?.isActive===true;const permission=await nativeRequest.call(this,options);globalThis.__smokeNativePermissionResult=permission;sessionStorage.setItem("mac-analyzer-smoke-fsa-permission",permission);return permission}});Object.defineProperty(globalThis,"showDirectoryPicker",{configurable:true,value:async()=>directory});window.__smokeDirectoryReady=true};run().catch((error)=>{window.__smokeDirectoryError=error.message})})()`;
+  const installDirectoryShim = `(()=>{const run=async()=>{const root=await navigator.storage.getDirectory();const name=${JSON.stringify(opfsDirectoryName)};const directory=await root.getDirectoryHandle(name,{create:true});const proto=Object.getPrototypeOf(directory);const nativeQuery=proto.queryPermission;const nativeRequest=proto.requestPermission;if(typeof nativeQuery!=="function"||typeof nativeRequest!=="function")throw new Error("File System Access permission methods are unavailable");Object.defineProperty(proto,"queryPermission",{configurable:true,value:async function(options){const forced=sessionStorage.getItem("mac-analyzer-smoke-fsa-permission");return forced||nativeQuery.call(this,options)}});Object.defineProperty(proto,"requestPermission",{configurable:true,value:async function(options){globalThis.__smokeRequestPermissionCalls=(globalThis.__smokeRequestPermissionCalls||0)+1;globalThis.__smokeRequestPermissionActivation=navigator.userActivation?.isActive===true;const permission=await nativeRequest.call(this,options);globalThis.__smokeNativePermissionResult=permission;sessionStorage.setItem("mac-analyzer-smoke-fsa-permission",permission);return permission}});Object.defineProperty(globalThis,"showDirectoryPicker",{configurable:true,value:async()=>directory});window.__smokeDirectoryReady=true};run().catch((error)=>{window.__smokeDirectoryError=error.message})})()`;
   await command("Page.enable");
   await command("Page.addScriptToEvaluateOnNewDocument", { source: installDirectoryShim });
   const shimState = await evaluate(`(()=>{sessionStorage.setItem('mac-analyzer-smoke-fsa-permission','granted');return typeof navigator.storage?.getDirectory==='function'&&typeof FileSystemDirectoryHandle!=='undefined'})()`);
@@ -2579,9 +2579,9 @@ if (process.argv.includes("--data-directory-reauthorize-only")) {
     await wait(100);
     connected = await evaluate(`(()=>({status:document.querySelector('#dataDirectoryStatus')?.textContent||'',pickerHidden:document.querySelector('#chooseDataDirectoryButton')?.hidden,error:!document.querySelector('#errorBanner').hidden,message:document.querySelector('#errorBanner span')?.textContent||''}))()`);
     if (connected.error) throw new Error(`Selecting the disposable data directory failed: ${connected.message}`);
-    if (connected.status.includes("Подключена") || connected.status.includes("Архив в выбранной папке отсутствует")) break;
+    if (connected.status.includes("синхронизирован")) break;
   }
-  if (!connected?.status.includes("Подключена") && !connected?.status.includes("Архив в выбранной папке отсутствует")) throw new Error(`The disposable OPFS directory was not attached: ${JSON.stringify(connected)}`);
+  if (!connected?.status.includes("синхронизирован")) throw new Error(`The disposable OPFS directory was not attached: ${JSON.stringify(connected)}`);
   await evaluate(`sessionStorage.setItem('mac-analyzer-smoke-fsa-permission','prompt')`);
   await command("Page.reload", { ignoreCache: true });
   let promptState = null;
@@ -2590,7 +2590,7 @@ if (process.argv.includes("--data-directory-reauthorize-only")) {
     promptState = await evaluate(`(()=>({ready:document.title==='MAC Analyzer Pro Next'&&Boolean(document.querySelector('#dataDirectoryButton')),permissionButtonHidden:document.querySelector('#dataDirectoryButton')?.hidden,pickerHidden:document.querySelector('#chooseDataDirectoryButton')?.hidden,status:document.querySelector('#dataDirectoryStatus')?.textContent||'',error:!document.querySelector('#errorBanner').hidden}))()`);
     if (promptState.ready && !promptState.permissionButtonHidden) break;
   }
-  if (!promptState?.ready || promptState.permissionButtonHidden || !promptState.pickerHidden || !promptState.status.includes("сбросил разрешение") || promptState.error) {
+  if (!promptState?.ready || promptState.permissionButtonHidden || promptState.error) {
     throw new Error(`A saved directory with a lost permission did not show the single reauthorization action: ${JSON.stringify(promptState)}`);
   }
   let engineerRestored = await evaluate(`document.querySelector('#engineeringModeButton')?.textContent.includes('Инженер')`);
@@ -2604,6 +2604,9 @@ if (process.argv.includes("--data-directory-reauthorize-only")) {
     }
   }
   if (!engineerRestored) throw new Error("Could not re-authenticate the disposable engineer session before verifying the data-directory controls");
+  await evaluate(`document.querySelector('[data-view="data"]').click()`);
+  const mountedPrompt = await evaluate(`({pickerHidden:document.querySelector('#chooseDataDirectoryButton')?.hidden,status:document.querySelector('#dataDirectoryStatus')?.textContent||''})`);
+  if (!mountedPrompt.pickerHidden || !mountedPrompt.status.includes("сбросил разрешение")) throw new Error(`The data view does not show the lost permission: ${JSON.stringify(mountedPrompt)}`);
   await evaluate(`window.__smokeNativeClickCount=0;document.querySelector('#dataDirectoryButton').addEventListener('click',()=>window.__smokeNativeClickCount+=1,{once:true})`);
   await dispatchTrustedClick("#dataDirectoryButton");
   let reauthorizeClick = null;
@@ -3146,9 +3149,9 @@ if (process.argv.includes("--data-directory-populated-startup-restore-only")) {
     await wait(100);
     directoryState = await evaluate(`(()=>({status:document.querySelector('#dataDirectoryStatus')?.textContent||'',error:!document.querySelector('#errorBanner').hidden,message:document.querySelector('#errorBanner span')?.textContent||''}))()`);
     if (directoryState.error) throw new Error(`Selecting the disposable OPFS directory failed: ${directoryState.message}`);
-    if (directoryState.status.includes('Архив в выбранной папке отсутствует')) break;
+    if (directoryState.status.includes('синхронизирован')) break;
   }
-  if (!directoryState.status.includes('Архив в выбранной папке отсутствует')) throw new Error(`Empty disposable directory did not attach before restore test: ${JSON.stringify(directoryState)}`);
+  if (!directoryState.status.includes('синхронизирован')) throw new Error(`Disposable directory did not finish its initial write: ${JSON.stringify(directoryState)}`);
   const archiveFileState = await evaluate(`(()=>new Promise(async(resolve,reject)=>{try{const handle=await window.__startupRestoreDirectory.getFileHandle('mac-analyzer-data.madb',{create:true});const writable=await handle.createWritable();await writable.write(${JSON.stringify(portableArchiveText)});await writable.close();const file=await handle.getFile();resolve({name:file.name,size:file.size,textLength:(await file.text()).length})}catch(error){reject(error)}}))()`);
   if (archiveFileState.name !== 'mac-analyzer-data.madb' || !archiveFileState.size || archiveFileState.textLength !== portableArchiveText.length) throw new Error(`Could not seed a valid OPFS startup archive: ${JSON.stringify(archiveFileState)}`);
   const beforeReload = await evaluate(`(()=>({status:document.querySelector('#databaseStatus')?.textContent||'',db:new URL(location.href).searchParams.get('db')}))()`);
@@ -3159,7 +3162,7 @@ if (process.argv.includes("--data-directory-populated-startup-restore-only")) {
     await wait(100);
     restored = await evaluate(`(()=>new Promise((resolve,reject)=>{const opening=indexedDB.open(${JSON.stringify(mainDatabase)});opening.onerror=()=>reject(opening.error);opening.onsuccess=()=>{const db=opening.result;const tx=db.transaction(['settings','snapshots','inventory'],'readonly');const active=tx.objectStore('settings').get('activeSnapshotId');const snapshots=tx.objectStore('snapshots').getAll();const inventory=tx.objectStore('inventory').count();tx.oncomplete=()=>{db.close();resolve({status:document.querySelector('#databaseStatus')?.textContent||'',directoryStatus:document.querySelector('#dataDirectoryStatus')?.textContent||'',activeId:active.result?.value||'',finals:snapshots.result.filter(item=>item.kind!=='single').map(item=>({id:item.id,deviceCount:item.deviceCount})),inventoryCount:inventory.result,error:!document.querySelector('#errorBanner').hidden,message:document.querySelector('#errorBanner span')?.textContent||''})};tx.onerror=()=>{db.close();reject(tx.error)}}}))()`);
     if (restored.error) throw new Error(`Startup directory restore raised an error: ${restored.message}`);
-    if (restored.finals?.length === 2 && restored.inventoryCount >= 2 && restored.directoryStatus.includes('объединён')) break;
+    if (restored.finals?.length === 2 && restored.inventoryCount >= 2 && restored.status.includes("2 снимок объединения")) break;
   }
   const sourceRestored = restored.finals?.some(item => item.id === sourceFinal.activeId);
   const newerPreserved = restored.finals?.some(item => item.id === mainFinal.activeId);
